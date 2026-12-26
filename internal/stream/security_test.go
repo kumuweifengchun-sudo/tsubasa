@@ -13,7 +13,7 @@ import (
 func TestRepairSpanOverflowDoesNotHang(t *testing.T) {
 	c := New(Config{
 		Client: false,
-		Send:   func([]byte, bool) error { return nil },
+		Send:   func(uint8, []byte, bool) error { return nil },
 	})
 	defer c.Close()
 
@@ -45,7 +45,7 @@ func TestStreamDataOverflowAndConnWindowEnforced(t *testing.T) {
 		Client:       false,
 		ConnWindow:   64 << 10,
 		StreamWindow: 32 << 10,
-		Send:         func([]byte, bool) error { return nil },
+		Send:         func(uint8, []byte, bool) error { return nil },
 	})
 	defer c.Close()
 	c.connRecvMax = 64 << 10
