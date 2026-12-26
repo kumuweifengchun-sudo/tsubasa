@@ -6,9 +6,14 @@ package frame
 // It tolerates reordering and duplicate fragments, and bounds its memory by
 // dropping incomplete messages once too many are in flight (lossy by design:
 // the payload is UDP, which may be lost anyway).
+// maxReasmBytes caps total memory buffered across all incomplete fragmented
+// messages in a single Reassembler (2 MiB, preventing 512 x 64 KiB = 64 MiB DoS).
+const maxReasmBytes = 2 << 20
+
 type Reassembler struct {
-	msgs map[uint16]*partial
-	cap  int
+	msgs  map[uint16]*partial
+	cap   int
+	bytes int // total len(buf) across all resident partial messages
 }
 
 type partial struct {
@@ -37,11 +42,14 @@ func (r *Reassembler) Push(f Frame) ([]byte, bool) {
 		// An empty datagram is complete by itself. Drop an older incomplete
 		// message with the same wrapped MsgID so it cannot remain resident until
 		// an unrelated capacity eviction.
-		delete(r.msgs, f.MsgID)
+		r.drop(f.MsgID)
 		return []byte{}, true
 	}
 	p := r.msgs[f.MsgID]
 	if p == nil || p.seq != f.Seq || len(p.buf) != int(f.Total) {
+		if p != nil {
+			r.drop(f.MsgID)
+		}
 		// New message, or a msgID reused after wrap. Seq is part of the partial
 		// identity so stale fragments cannot mix into a fresh same-size message.
 		p = &partial{
@@ -50,7 +58,8 @@ func (r *Reassembler) Push(f Frame) ([]byte, bool) {
 			covered: make([]bool, f.Total),
 		}
 		r.msgs[f.MsgID] = p
-		r.evict()
+		r.bytes += len(p.buf)
+		r.evict(f.MsgID)
 	}
 	if int(f.Off)+len(f.Data) > len(p.buf) {
 		return nil, false // out of bounds (cannot happen for our own splitter)
@@ -64,17 +73,28 @@ func (r *Reassembler) Push(f Frame) ([]byte, bool) {
 		}
 	}
 	if p.got >= int(f.Total) {
-		delete(r.msgs, f.MsgID)
+		r.drop(f.MsgID)
 		return p.buf, true
 	}
 	return nil, false
 }
 
-// evict drops arbitrary incomplete messages until under the cap.
-func (r *Reassembler) evict() {
-	for len(r.msgs) > r.cap {
+func (r *Reassembler) drop(id uint16) {
+	if old, ok := r.msgs[id]; ok {
+		r.bytes -= len(old.buf)
+		delete(r.msgs, id)
+	}
+}
+
+// evict drops arbitrary incomplete messages (other than keepID) until both
+// count and total buffered byte caps are satisfied.
+func (r *Reassembler) evict(keepID uint16) {
+	for len(r.msgs) > r.cap || (r.bytes > maxReasmBytes && len(r.msgs) > 1) {
 		for id := range r.msgs {
-			delete(r.msgs, id)
+			if id == keepID && len(r.msgs) > 1 {
+				continue
+			}
+			r.drop(id)
 			break
 		}
 	}

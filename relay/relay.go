@@ -181,6 +181,13 @@ type Config struct {
 	// lets a stream be opened to one. Off, such a packet is dropped and such a
 	// stream refused.
 	ClientToClient bool
+	// AllowPrivateTargets (Server, Streams) allows -streams to dial RFC 1918,
+	// CGNAT, IPv6 ULA, and non-loopback host addresses. Off by default to
+	// prevent SSRF into the server's LAN/VPC.
+	AllowPrivateTargets bool
+	// OwnIPs (Server, multi-client TUN) are the server's own TUN interface
+	// addresses, which clients are forbidden from claiming or hijacking.
+	OwnIPs []netip.Addr
 	// Carried, on a VPN server that serves several clients over one TUN, also
 	// takes the clients whose sessions a chain of relays carries (carry.go):
 	// the chain's last hop comes to Carried.Conn under Carried.PSK, and the
@@ -548,7 +555,7 @@ type Server struct {
 	// configured UDP upstream; a Middle overrides it to splice in the next hop.
 	newUpstream func(ctx context.Context, sid uint32) (upConn, error)
 
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	sessions map[uint32]*serverSession
 	reaper   due.Timer
 	// sole is what every session's datagrams are under, where that is one
@@ -696,10 +703,12 @@ type serverSession struct {
 	innerAddrs []netip.Addr
 	saidAddrs  []netip.Addr // of innerAddrs, those the client said it holds (holds)
 
-	mu    sync.Mutex
-	peer  *net.UDPAddr                  // where the session's first path comes from
-	paths [crypto.MaxPaths]*net.UDPAddr // and each further one, by path
-	last  time.Time
+	mu         sync.Mutex
+	peer       *net.UDPAddr                  // where the session's first path comes from
+	paths      [crypto.MaxPaths]*net.UDPAddr // and each further one, by path
+	last       time.Time
+	probeWin   time.Time // rate-limit window for respondProbeReq
+	probeCount int       // probes answered in probeWin
 }
 
 // maxInnerAddrs caps the inner addresses one session may claim, so a misbehaving
@@ -999,7 +1008,7 @@ func (s *Server) Run(ctx context.Context) error {
 		wg.Add(1)
 		go func(c packetWire) {
 			defer wg.Done()
-			if err := s.recvLoop(runCtx, c); err != nil {
+			if err := s.recvLoop(runCtx, coalescedPacketWire(c)); err != nil {
 				errs <- err
 			}
 		}(c)
@@ -1169,11 +1178,16 @@ func (s *Server) handle(ctx context.Context, pkt []byte, addr *net.UDPAddr, ss *
 		case link.EventProbeReq:
 			s.respondProbeReq(ss, ev.Gen, ev.Specs)
 		case link.EventShapeCfg:
-			if err := ss.link.SetWindow(ev.Win, ev.MaxWire); err != nil {
+			maxWire := ev.MaxWire
+			limit := s.cfg.linkConfig().MaxWire
+			if maxWire > limit {
+				maxWire = limit
+			}
+			if err := ss.link.SetWindow(ev.Win, maxWire); err != nil {
 				s.cfg.logf("session %d shapecfg rejected: %v", id, err)
 			} else {
 				s.cfg.logf("session %d egress shaped to wire [%d,%d] mtu %d",
-					id, ev.Win.Lo, ev.Win.Hi, ev.MaxWire)
+					id, ev.Win.Lo, ev.Win.Hi, maxWire)
 			}
 		case link.EventFecCfg:
 			ss.link.SetRedundancy(ev.Redundancy) // peer's loss feedback for our egress
@@ -1280,6 +1294,7 @@ func (s *Server) writeUp(ss *serverSession, pkt []byte) {
 		if !s.keys.admit(s.cfg, ss.key, pkt) {
 			return // from an inner address this client does not hold
 		}
+		clampTCPMSS(pkt, ss.link.MaxAppPayload())
 		s.registerHub(ss, pkt)
 		s.reclaim(ss)
 		if err := s.hub.fromClient(ss, pkt, s.cfg.ClientToClient, s.cfg.logf); err != nil {
@@ -1308,6 +1323,11 @@ func (s *Server) answerNack(ss *serverSession, nacks []frame.NackEntry) {
 	}
 }
 
+const (
+	maxProbeReqPerMsg = 64
+	maxProbesPer10s   = 2048
+)
+
 // respondProbeReq emits the calibration probes the peer asked for, each sealed
 // to the requested wire size, to the session's current peer address.
 func (s *Server) respondProbeReq(ss *serverSession, gen uint32, specs []frame.ProbeSpec) {
@@ -1315,7 +1335,32 @@ func (s *Server) respondProbeReq(ss *serverSession, gen uint32, specs []frame.Pr
 	if peer == nil {
 		return
 	}
-	for _, size := range probeSizes(specs) {
+	sizes := probeSizes(specs)
+	if len(sizes) > maxProbeReqPerMsg {
+		sizes = sizes[:maxProbeReqPerMsg]
+	}
+	now := time.Now()
+	ss.mu.Lock()
+	if now.Sub(ss.probeWin) >= 10*time.Second {
+		ss.probeWin = now
+		ss.probeCount = 0
+	}
+	budget := maxProbesPer10s - ss.probeCount
+	if budget <= 0 {
+		ss.mu.Unlock()
+		return
+	}
+	if len(sizes) > budget {
+		sizes = sizes[:budget]
+	}
+	ss.probeCount += len(sizes)
+	ss.mu.Unlock()
+
+	maxWire := s.cfg.linkConfig().MaxWire
+	for _, size := range sizes {
+		if size > maxWire {
+			continue
+		}
 		wire, err := ss.link.EncodeProbe(gen, size)
 		if err != nil {
 			continue
@@ -1436,8 +1481,9 @@ func (s *Server) adopt(ctx context.Context, sess *crypto.Session, w worn, site s
 		ss.rbTimer = time.AfterFunc(time.Hour, func() { s.releaseDue(ss) })
 		ss.rbTimer.Stop()
 	}
+	const maxServerSessions = 4096
 	s.mu.Lock()
-	if _, exists := s.sessions[l.ID()]; exists {
+	if _, exists := s.sessions[l.ID()]; exists || len(s.sessions) >= maxServerSessions {
 		s.mu.Unlock()
 		_ = up.Close()
 		s.cfg.logf("session id collision %d; rejecting new handshake", l.ID())
@@ -1777,6 +1823,7 @@ func (s *Server) inPlaceOf(ss *serverSession, proof []byte) {
 			s.route(ss, ip)
 		}
 	}
+	s.migrateStreams(old, ss)
 	s.follows(ss, old)
 	s.cfg.logf("session %d takes the place of session %d", ss.link.ID(), old.link.ID())
 	if !s.single { // a single-client server lets the old session go when it hears the new one (heard)
@@ -2744,6 +2791,9 @@ func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireCon
 		rtt = min(rtt, took)
 	}
 	l.SetHandshakeRTT(rtt) // what the first timers go by
+	if est := l.Steady(); est != nil {
+		est.SeedRTT(rtt)
+	}
 	if cfg.FEC.Enabled {
 		l.EnableFEC(cfg.FEC.maxGen(), cfg.FEC.minR())
 		l.FlushEvery(cfg.FEC.flushInterval())
@@ -3361,6 +3411,11 @@ func (c *Client) pumpLocal(ctx context.Context) {
 			}
 		}
 		if wires == nil {
+			if _, isTun := c.app.(*tunApp); isTun {
+				clampTCPMSS(cl.b, l.MaxAppPayload())
+			} else if _, isRouted := c.app.(*routedApp); isRouted {
+				clampTCPMSS(cl.b, l.MaxAppPayload())
+			}
 			if wires, err = l.Encode(cl.b); err != nil {
 				c.cfg.logf("encode: %v", err)
 				continue

@@ -6,6 +6,7 @@ package faketcp
 
 import (
 	"bytes"
+	crand "crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -422,8 +423,10 @@ func (l *Listener) onPacket(src netip.AddrPort, seg segment, raw []byte) []byte 
 			l.mu.Unlock()
 			return nil // table full: drop the new flow rather than evict a live one
 		}
-		l.nextISN += 0x01000000 // distinct ISN per peer
-		tp = &trackedPeer{ep: NewEndpoint(seg.dstIP, seg.dstPort, seg.srcIP, seg.srcPort, l.nextISN, true)}
+		var isnBuf [4]byte
+		_, _ = crand.Read(isnBuf[:])
+		isn := binary.BigEndian.Uint32(isnBuf[:])
+		tp = &trackedPeer{ep: NewEndpoint(seg.dstIP, seg.dstPort, seg.srcIP, seg.srcPort, isn, true)}
 		l.peers[src] = tp
 	}
 	tp.lastSeen = now

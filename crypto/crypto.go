@@ -438,6 +438,16 @@ func (s *Session) Arrived() (got, of uint64) {
 	return got, of
 }
 
+// DropPhase0 clears the initial X25519-only keys once the post-quantum phase-1
+// keys have been confirmed by the peer, removing stale key material from memory.
+func (s *Session) DropPhase0() {
+	s.mu.Lock()
+	if s.upgraded {
+		s.phase[0] = nil
+	}
+	s.mu.Unlock()
+}
+
 // Upgraded reports whether Upgrade has run.
 func (s *Session) Upgraded() bool {
 	s.mu.Lock()
@@ -783,9 +793,12 @@ type Responder struct {
 	// flows that come back (PathJoin.Back). nil: it is.
 	Here func(key int, sid uint32) bool
 
-	mu   sync.Mutex
-	seen map[[pubSize]byte]int64 // ephC -> unix ts, for handshake replay rejection
+	mu        sync.Mutex
+	seen      map[[pubSize]byte]int64 // ephC -> unix ts, for handshake replay rejection
+	lastPrune int64
 }
+
+const maxSeenKeys = 65536
 
 func NewResponder(psk []byte) *Responder { return NewMultiResponder([][]byte{psk}) }
 
@@ -893,14 +906,21 @@ func (r *Responder) vet(ephC, pt []byte) (versions []byte, peerCaps Caps, now in
 	var key [pubSize]byte
 	copy(key[:], ephC)
 	r.mu.Lock()
-	for k, t := range r.seen { // opportunistic prune
-		if now-t > 2*maxSkewS {
-			delete(r.seen, k)
+	if now-r.lastPrune >= 5 || len(r.seen) >= maxSeenKeys {
+		for k, t := range r.seen { // amortized prune
+			if now-t > 2*maxSkewS {
+				delete(r.seen, k)
+			}
 		}
+		r.lastPrune = now
 	}
 	if _, dup := r.seen[key]; dup {
 		r.mu.Unlock()
 		return nil, 0, 0, ErrReplay
+	}
+	if len(r.seen) >= maxSeenKeys {
+		r.mu.Unlock()
+		return nil, 0, 0, ErrReplay // table saturated: refuse new keys until stale entries expire
 	}
 	r.seen[key] = now
 	r.mu.Unlock()

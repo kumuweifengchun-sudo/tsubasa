@@ -27,6 +27,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	mrand "math/rand/v2"
 	"runtime"
 	"slices"
@@ -313,6 +314,8 @@ type Conn struct {
 	sentPackets  uint64
 	turns        [3]uint64  // turns of the loop: for a packet, for the timer, for anything else
 	flushes      uint64     // calls of SendBatch
+	winScan      []*Stream  // reusable scratch slice for queueWindowUpdates (zero alloc per turn)
+	repBuf       []byte     // reusable scratch slice for appendReport (zero alloc per packet)
 	fed          []*Stream  // streams this turn took bytes from: their writers are woken at its end
 	trace        [24]string // the latest notable events, for Dump
 	traceN       int
@@ -1022,7 +1025,7 @@ func (c *Conn) run() {
 func (c *Conn) onPacketOn(path uint8, p []byte, now time.Time) (kept bool) {
 	var room [inlineFrames]frame
 	pn, below, frames, err := parsePacketInto(p, room[:])
-	if err != nil || below > pn {
+	if err != nil || below > pn || pn >= 1<<62 {
 		return false
 	}
 	c.lastRecv, c.strange = now, false
@@ -1183,6 +1186,12 @@ func (c *Conn) onFrames(frames []frame, now time.Time) {
 				c.ackDelay = min(time.Duration(f.off)*time.Microsecond, c.cfg.MaxAckDelay)
 			}
 		case fStream:
+			if uint64(len(f.data)) > math.MaxUint64-f.off {
+				if s := c.stream(f.id); s != nil {
+					c.resetStream(s, 2)
+				}
+				break
+			}
 			if s := c.peerStream(f.id); s != nil {
 				c.onStreamData(s, f.off, f.data, f.fin)
 			} else {
@@ -1292,6 +1301,10 @@ func (c *Conn) peerStream(id uint64) *Stream {
 }
 
 func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
+	if uint64(len(data)) > math.MaxUint64-off {
+		c.resetStream(s, 2)
+		return
+	}
 	end := off + uint64(len(data))
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1301,8 +1314,16 @@ func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
 	// The peer counted what it sent against the connection's window, whatever
 	// becomes of the stream: of one that is reset it is taken as read, and
 	// that is its credit return.
+	connGrace := max(defaultConnWindow, c.cfg.ConnWindow) - c.cfg.ConnWindow
 	if end > s.recvHigh {
-		c.connRecvd += end - s.recvHigh
+		delta := end - s.recvHigh
+		if delta > math.MaxUint64-c.connRecvd || (!s.resetRecv && !s.resetSent && c.connRecvd+delta > c.connRecvMax+connGrace) {
+			s.mu.Unlock()
+			c.resetStream(s, 2) // the peer ignored connection-level flow control
+			s.mu.Lock()
+			return
+		}
+		c.connRecvd += delta
 		s.recvHigh = end
 	}
 	if s.resetRecv || s.resetSent {
@@ -1311,7 +1332,8 @@ func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
 	}
 	// A peer that has not heard this end's windows takes them for the usual
 	// ones: what it sends by that is taken, not held against it.
-	if end > s.recvMax+max(defaultStreamWindow, c.cfg.StreamWindow)-c.cfg.StreamWindow {
+	streamGrace := max(defaultStreamWindow, c.cfg.StreamWindow) - c.cfg.StreamWindow
+	if end > s.recvMax+streamGrace {
 		s.mu.Unlock()
 		c.resetStream(s, 2) // the peer ignored flow control
 		s.mu.Lock()
@@ -1884,8 +1906,8 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	// else goes; it does not go alone before then.
 	hasAck, ackRides := false, !c.ackNow
 	if (c.ackNow || (!c.ackDue.IsZero() || c.strange) && withData) && !c.arr.topAt.IsZero() && !c.behind {
-		var report [256]byte
-		ack := c.appendReport(report[:0], now)
+		c.repBuf = c.appendReport(c.repBuf[:0], now)
+		ack := c.repBuf
 		if n := before(len(ack)); (rep != nil && n+repairHeader+len(sym) > maxPacket-memberRoom) || (need > 0 && n+need > room) {
 			if c.ackNow {
 				// No room for both: the report goes first, alone, and the
@@ -2178,14 +2200,16 @@ func (c *Conn) queueWindowUpdates(now time.Time) {
 	}
 	c.ready = c.ready[:0]
 	c.mu.Lock()
-	ss := make([]*Stream, 0, len(c.streams))
+	ss := c.winScan[:0]
 	for _, s := range c.streams {
 		ss = append(ss, s)
 	}
 	c.mu.Unlock()
+	c.winScan = ss
 	var consumed uint64
 	var resets []*Stream
-	for _, s := range ss {
+	for i, s := range ss {
+		ss[i] = nil // do not pin closed streams past this turn
 		s.mu.Lock()
 		if (s.cut || s.stopped && s.finAcked) && s.unacked == 0 && s.sendNext >= min(s.finOff(), s.peerMax) {
 			s.wantReset = true
@@ -2290,6 +2314,9 @@ func (c *Conn) fill(b []byte, maxPacket int, frames []sentFrame) ([]byte, []sent
 		frames = append(frames, sentFrame{typ: f.typ, id: f.id})
 		c.ctrl = c.ctrl[1:]
 	}
+	if len(c.ctrl) == 0 {
+		c.ctrl = c.ctrl[:0]
+	}
 	if !c.reads312() {
 		b, frames = c.fillDatagrams(b, maxPacket, frames)
 	}
@@ -2348,7 +2375,7 @@ func (c *Conn) fillStream(s *Stream, b []byte, maxPacket int, frames []sentFrame
 		return b, frames
 	}
 	if s.local && !s.openSent {
-		if nb := appendOpen(b, s.id, s.addr); len(nb)+streamFrameOverhead < maxPacket {
+		if nb := appendOpen(b, s.id, s.addr); len(nb) <= maxPacket {
 			b = nb
 			frames = append(frames, sentFrame{typ: fOpen, id: s.id})
 			s.openSent = true
@@ -2440,6 +2467,17 @@ func (c *Conn) reap() {
 			if g.at.Before(cut) {
 				delete(c.forgotten, id)
 			}
+		}
+		// Hard cap even if >4096 streams closed within a single minute (S6).
+		for len(c.forgotten) > 4096 {
+			var oldID uint64
+			var oldAt time.Time
+			for id, g := range c.forgotten {
+				if oldAt.IsZero() || g.at.Before(oldAt) {
+					oldID, oldAt = id, g.at
+				}
+			}
+			delete(c.forgotten, oldID)
 		}
 	}
 }

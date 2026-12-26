@@ -157,7 +157,7 @@ func buildTLSHello(tmpl *Template, psk []byte, serverName string, path *crypto.P
 		return nil, nil, nil, nil, err
 	}
 	var random [32]byte
-	sessionID, enc, cfg := make([]byte, 32), make([]byte, 32), make([]byte, 1)
+	sessionID, cfg := make([]byte, 32), make([]byte, 1)
 	payload := append(append([]byte(nil), init.Nonce...), init.Sealed...)
 	var ticket []byte
 	if returns {
@@ -167,17 +167,25 @@ func buildTLSHello(tmpl *Template, psk []byte, serverName string, path *crypto.P
 		}
 		ticket = make([]byte, n)
 	}
-	for _, b := range [][]byte{random[:], sessionID, enc, cfg, ticket} {
+	for _, b := range [][]byte{random[:], sessionID, cfg, ticket} {
 		if _, err := rand.Read(b); err != nil {
 			return nil, nil, nil, nil, err
 		}
+	}
+	enc, err := randomX25519Pub()
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	x25519Pub, err := randomX25519Pub()
+	if err != nil {
+		return nil, nil, nil, nil, err
 	}
 	hello, err := tmpl.Build(Fill{
 		Random:     random,
 		SessionID:  sessionID,
 		ServerName: serverName,
 		HybridKey:  append(append([]byte(nil), init.KEMKey...), init.X25519...),
-		X25519Key:  init.X25519,
+		X25519Key:  x25519Pub,
 		ECHPayload: echBody(cfg[0], enc, payload),
 		Ticket:     ticket,
 	})

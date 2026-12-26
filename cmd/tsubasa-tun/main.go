@@ -81,11 +81,12 @@ func main() {
 	hop := flag.String("hop", "", "client: after about this long (give or take a third) a session that has carried something is left, at its next rest, for a new one, from fresh source ports and with a handshake of its own; the new one serves before the old is let go, and streams go on across it. A session is then a flow of minutes to one port, not of days. 0: never. Unless given, 15m with -look, and never without")
 	metricsAddr := flag.String("metrics", "", "client: serve metrics at this address (JSON at /, Prometheus at /metrics)")
 	idle := flag.Duration("idle", 2*time.Minute, "server: drop sessions idle longer than this")
-	tailRepair := flag.Bool("tail-repair", true, "server, with -streams: send repair packets behind what streams send, ahead of its loss, so that what is lost is rebuilt on arrival; without it repairs go once a loss is found, a round trip later")
+	tailRepair := flag.Bool("tail-repair", true, "with -streams: send repair packets behind what streams send, ahead of its loss, so that what is lost is rebuilt on arrival; without it repairs go once a loss is found, a round trip later")
 	maxRate := flag.String("max-rate", "", "server: the most the streams sent to clients take on the wire, in bits a second with IP and UDP headers counted, as 100M (k, M, G): the machine's port speed, which the stream rate control then never goes above. Shared by the clients: what one does not use, the others may. What goes as packets is not held to it")
 	connWindow := flag.String("conn-window", "", "server, with -streams: how far a client's streams may run ahead of what is read here, all together, as 32M (K, M, G): what each client's streams may make this server hold; 64M unless set, or a quarter of the memory the server keeps within where that is less. One stream has half of it at the most; over a long, fast path more of it lets one go faster")
-	streams := flag.Bool("streams", false, "server: take TCP connections from clients as reliable streams and open them here, resolving names here too (yamabiko's SOCKS mode uses them when this is on); off, TCP is carried inside the tunnel")
+	streams := flag.Bool("streams", false, "carry TCP/UDP over reliable streams instead of raw TUN packets (server: accept streams and open targets; client: terminate TUN TCP/UDP in a userspace gVisor stack and forward via streams)")
 	gateway := flag.Bool("gateway", false, "server: act as an internet gateway (enable ip_forward + NAT the tunnel subnet; auto-reverted on exit)")
+	workers := flag.Int("workers", 0, "server: number of SO_REUSEPORT UDP receive workers (0 = single socket)")
 	multi := flag.Bool("multi", false, "server: serve many clients over one TUN, demuxed by inner address (each client needs a distinct tun-addr)")
 	peersPath := flag.String("peers", "", "server: file giving each client a password of its own and the inner addresses it may use (one [name] section each: password, ips); implies -multi. Without it every client shares the one password, and any of them can take over another's inner address. With it, the shared password may be left out, and then only the listed clients are served")
 	controlAddr := flag.String("control", "", "server: serve the local control interface here, a loopback address (127.0.0.1:PORT) or unix:PATH: POST /v1/reload reads the -peers file again (as SIGHUP does), GET /v1/users counts each client, GET /v1/flows lists the connections the server has open for them (docs/how-it-works.md)")
@@ -193,6 +194,12 @@ func main() {
 			log.Fatalf("tsubasa-tun: -hop: %v", err)
 		}
 		cfg.LookName = *lookName
+		cfg.NoTailRepair = !*tailRepair
+		if *streams {
+			if cfg.ConnWindow, err = relay.ParseConnWindow(*connWindow); err != nil {
+				log.Fatalf("tsubasa-tun: -conn-window: %v", err)
+			}
+		}
 	} else {
 		cfg.Streams = *streams
 		cfg.ClientToClient = *clientToClient
@@ -310,8 +317,16 @@ func main() {
 				ctl.logReload()
 			}
 		}()
+		if v4, v6, err := netcfg.TunAddrs(*tunAddr); err == nil {
+			for _, p := range []netip.Prefix{v4, v6} {
+				if p.IsValid() {
+					cfg.OwnIPs = append(cfg.OwnIPs, p.Addr())
+				}
+			}
+		}
+		cfg.Workers = *workers
 		if *carryListen != "" {
-			last, err := relay.ListenPorts(*carryListen, false)
+			last, err := relay.ListenPorts(*carryListen, *workers > 1)
 			if err != nil {
 				log.Fatalf("tsubasa-tun: -carry-listen: %v", err)
 			}
@@ -336,8 +351,22 @@ func main() {
 	if *server == "" && relays == nil {
 		log.Fatal("tsubasa-tun: -server is required in client mode (or -via, through a chain of relays)")
 	}
-	relay.WarnPackets("tsubasa-tun", "tsubasa-tun has none as a client, whatever the server takes", "use yamabiko here, and -streams at the server")
-	cfg.Calibrate = *calibrate
+	if !*streams {
+		relay.WarnPackets("tsubasa-tun", "tsubasa-tun client started without -streams", "pass -streams (with -streams at the server) or use yamabiko for full stream throughput")
+	}
+	calOn := *calibrate
+	if *look != "" {
+		explicitCal := false
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "calibrate" {
+				explicitCal = true
+			}
+		})
+		if !explicitCal {
+			calOn = false // X7: avoid 36-packet calibration burst at t=0 under -look unless requested
+		}
+	}
+	cfg.Calibrate = calOn
 	cfg.Calib.DiscoverMTU = *pmtu
 	if *report > 0 {
 		cfg.OnReport = func(s string) { fmt.Print(s) }
@@ -361,12 +390,25 @@ func main() {
 	}
 	// The adapter's addresses, which a server of several clients is told when
 	// the session is made: it sends this client what is for them from then.
+	var own4, own6 netip.Prefix
 	if v4, v6, err := netcfg.TunAddrs(*tunAddr); err == nil {
+		own4, own6 = v4, v6
 		for _, p := range []netip.Prefix{v4, v6} {
 			if p.IsValid() {
 				cfg.Inner = append(cfg.Inner, netip.PrefixFrom(p.Addr(), p.Addr().BitLen()))
 			}
 		}
+	}
+	var sr *tunStreamRouter
+	if *streams {
+		sr, err = newTunStreamRouter(uint32(*tunMTU), func(p []byte) error {
+			_, werr := dev.Write(p)
+			return werr
+		}, own4, own6)
+		if err != nil {
+			log.Fatalf("tsubasa-tun: -streams: %v", err)
+		}
+		cfg.Router = sr
 	}
 	var conn *relay.Client
 	if relays != nil {
@@ -379,6 +421,12 @@ func main() {
 		log.Printf("tsubasa-tun client: through the chain at %v, the session its own", relays)
 	} else {
 		conn = relay.NewTunClient(dev, servers, cfg, *keepalive)
+	}
+	if sr != nil {
+		sr.setClient(conn)
+		go sr.run(ctx)
+		defer sr.close()
+		log.Printf("tsubasa-tun client: -streams enabled (TCP/UDP via gVisor reliable streams, ICMP/other via raw packets)")
 	}
 	log.Printf("tsubasa-tun client: %s <-> %v", dev.Name(), servers)
 	if err := conn.Start(ctx); err != nil {
@@ -427,7 +475,8 @@ func runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts t
 	if !cfg.ClientToClient && (opts.multi || opts.transport == "auto") {
 		log.Print("tsubasa-tun: clients of this server are kept apart; -client-to-client lets them reach each other")
 	}
-	conn, err := relay.ListenWire(opts.listen, opts.transport, false)
+	reusePort := cfg.Workers > 1
+	conn, err := relay.ListenWire(opts.listen, opts.transport, reusePort)
 	if err != nil {
 		return fmt.Errorf("listen (%s): %w", opts.transport, err)
 	}

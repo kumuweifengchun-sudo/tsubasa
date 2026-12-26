@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,7 +26,15 @@ func controlListen(addr string) (net.Listener, error) {
 		if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSocket != 0 {
 			_ = os.Remove(path) // left by a server that did not get to remove it
 		}
-		return net.Listen("unix", path)
+		ln, err := net.Listen("unix", path)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.Chmod(path, 0o600); err != nil {
+			_ = ln.Close()
+			return nil, fmt.Errorf("-control %q: chmod 0600: %w", addr, err)
+		}
+		return ln, nil
 	}
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -90,12 +99,48 @@ func (c control) handler() http.Handler {
 		}
 		writeJSON(w, http.StatusOK, out)
 	})
-	return mux
+	return controlGuard(mux, os.Getenv("TSUBASA_CONTROL_TOKEN"))
+}
+
+// controlGuard blocks browser CSRF / DNS rebinding against loopback HTTP
+// listeners and enforces bearer authentication when TSUBASA_CONTROL_TOKEN is set.
+func controlGuard(next http.Handler, token string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Origin") != "" {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "cross-origin requests are refused"})
+			return
+		}
+		if r.Host != "" && r.Host != "localhost" && !strings.HasPrefix(r.Host, "localhost:") {
+			host := r.Host
+			if h, _, err := net.SplitHostPort(host); err == nil {
+				host = h
+			}
+			host = strings.Trim(host, "[]")
+			if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "invalid Host header"})
+				return
+			}
+		}
+		if token != "" {
+			got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // serve answers on ln until ctx ends.
 func (c control) serve(ctx context.Context, ln net.Listener) {
-	srv := &http.Server{Handler: c.handler(), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{
+		Handler:           c.handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       30 * time.Second,
+	}
 	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
 	defer stop()
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {

@@ -80,9 +80,9 @@ type hop struct {
 	down   atomic.Uint32 // the downstream session that has this hop: the one it was made for, or the one that took its place
 }
 
-// hopQueue is how many payloads wait each way: on the way up, also for the
-// handshake with the next hop, which a session's first datagrams arrive before.
-const hopQueue = 256
+// hopQueue is how many payloads wait each way: sized for high-BDP bursts
+// (2048 packets ~= 2.8 MiB) instead of dropping at 256 packets (~350 KB).
+const hopQueue = 2048
 
 func (m *Middle) newHop(ctx context.Context, sid uint32) *hop {
 	hctx, cancel := context.WithCancel(ctx)

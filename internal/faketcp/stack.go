@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"hash/maphash"
 	"net/netip"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -182,6 +183,9 @@ func (e *Endpoint) ttl() uint8 {
 	case e.isServer:
 		return listenerTTL
 	}
+	if runtime.GOOS == "linux" {
+		return listenerTTL
+	}
 	return dialerTTL
 }
 
@@ -246,7 +250,9 @@ func (l *LinuxLook) Out(pkt []byte) []byte {
 			var b [2]byte
 			_, _ = rand.Read(b[:])
 			f = &flowID{next: uint16(b[0])<<8 | uint16(b[1])}
-			l.ids[key] = f
+			if len(l.ids) < 4096 {
+				l.ids[key] = f
+			}
 		}
 		s.id, f.at = f.next, now
 		f.next++

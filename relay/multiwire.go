@@ -32,15 +32,20 @@ type multiWire struct {
 	fanned atomic.Bool // more than one wire: reads come from in
 	direct sync.Mutex  // held across a read of the one wire, while there is one
 
-	in     chan []byte   // datagrams read, each in a buffer from multiReadPool
-	failed chan error    // the first wire's read error: without it there is no session
-	closed chan struct{} // closed by Close
+	in     chan multiReadItem // datagrams read, each in a pooled *[]byte (zero slice-header escape)
+	failed chan error         // the first wire's read error: without it there is no session
+	closed chan struct{}      // closed by Close
 	once   sync.Once
 
 	deadline deadline.Deadline // of a read of in
 
 	mu  sync.Mutex
 	all []*pathWire // every wire not yet closed, those exchanged away and still read among them
+}
+
+type multiReadItem struct {
+	bp *[]byte
+	n  int
 }
 
 // pathWire is one wire of a multiWire.
@@ -59,7 +64,7 @@ const retiredFor = 2 * time.Second
 // have carried nothing yet.
 func newMultiWire(first wireConn, more []wireConn) *multiWire {
 	m := &multiWire{
-		in:     make(chan []byte, 256),
+		in:     make(chan multiReadItem, 256),
 		failed: make(chan error, 1),
 		closed: make(chan struct{}),
 	}
@@ -191,7 +196,7 @@ func (m *multiWire) read(path uint8, pw *pathWire) {
 			continue
 		}
 		select {
-		case m.in <- (*bp)[:n]:
+		case m.in <- multiReadItem{bp: bp, n: n}:
 		case <-m.closed:
 			multiReadPool.Put(bp)
 			return
@@ -214,8 +219,8 @@ func (m *multiWire) Read(p []byte) (int, error) {
 	default:
 	}
 	select {
-	case b := <-m.in:
-		return m.take(p, b), nil
+	case item := <-m.in:
+		return m.take(p, item), nil
 	case err := <-m.failed:
 		return 0, err
 	case <-m.deadline.Passed():
@@ -225,17 +230,15 @@ func (m *multiWire) Read(p []byte) (int, error) {
 	}
 }
 
-func (m *multiWire) take(p, b []byte) int {
-	n := copy(p, b)
-	b = b[:cap(b)]
-	multiReadPool.Put(&b)
+func (m *multiWire) take(p []byte, item multiReadItem) int {
+	b := *item.bp
+	n := copy(p, b[:item.n])
+	multiReadPool.Put(item.bp)
 	return n
 }
 
-// Write sends a sealed packet on the wire of the path in its header. Anything
-// that is not one -- a handshake -- goes on the first, as does a packet for a
-// path that has no wire.
-func (m *multiWire) Write(p []byte) (int, error) {
+// wireFor returns the wire of the path named in p's sealed header (or path 0).
+func (m *multiWire) wireFor(p []byte) wireConn {
 	pw := m.paths[0].Load()
 	if len(p) >= 12 && p[0]|p[1]|p[2]|p[3] != 0 {
 		if q := int(p[4] & 0x7f); q < len(m.paths) {
@@ -244,7 +247,14 @@ func (m *multiWire) Write(p []byte) (int, error) {
 			}
 		}
 	}
-	return pw.w.Write(p)
+	return pw.w
+}
+
+// Write sends a sealed packet on the wire of the path in its header. Anything
+// that is not one -- a handshake -- goes on the first, as does a packet for a
+// path that has no wire.
+func (m *multiWire) Write(p []byte) (int, error) {
+	return m.wireFor(p).Write(p)
 }
 
 func (m *multiWire) SetReadDeadline(t time.Time) error {

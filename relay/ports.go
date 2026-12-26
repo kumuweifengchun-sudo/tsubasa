@@ -270,6 +270,8 @@ func flowKey(addr *net.UDPAddr) netip.AddrPort {
 	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 }
 
+const maxPortVia = 16384
+
 // note records which socket a flow came to. sure says a datagram of it has
 // authenticated; one that has not moves nothing that one has.
 func (p *PortSet) note(addr *net.UDPAddr, sock int, sure bool) {
@@ -287,6 +289,18 @@ func (p *PortSet) note(addr *net.UDPAddr, sock int, sure bool) {
 		return // not on the word of a datagram that has proved nothing
 	}
 	p.mu.Lock()
+	if !ok && len(p.via) >= maxPortVia {
+		if !sure {
+			p.mu.Unlock()
+			return // refuse unbounded unconfirmed growth under spoofed UDP floods
+		}
+		for k, e := range p.via {
+			if !e.sure {
+				delete(p.via, k)
+				break
+			}
+		}
+	}
 	p.via[flow] = portVia{sock: uint8(sock), sure: sure || (ok && v.sure && int(v.sock) == sock), at: now}
 	p.known.Store(int32(len(p.via)))
 	p.mu.Unlock()

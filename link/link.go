@@ -622,6 +622,23 @@ func (l *Link) slowestRTT() time.Duration {
 // handshake.
 func (l *Link) Secured() bool { return l.sess.Upgraded() }
 
+// MaxAppPayload is the largest single unfragmented application datagram that
+// fits on the wire under the link's current MTU, overhead, and drop window.
+func (l *Link) MaxAppPayload() int {
+	l.pmu.RLock()
+	p := l.p
+	l.pmu.RUnlock()
+	top := p.MaxWire
+	if p.Win.Hi >= p.Win.Lo && p.Win.Hi > 0 && p.Win.Hi >= top {
+		top = p.Win.Lo - 1
+	}
+	n := top - p.Overhead - p.DataHdr
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
 // Encode turns one application datagram into the wire datagrams to transmit.
 func (l *Link) Encode(app []byte) ([][]byte, error) {
 	if len(app) > 0xFFFF {
@@ -955,7 +972,7 @@ func (l *Link) mostIn(hdr int) int {
 	if owed := l.ctl.owed.Load(); owed != 0 {
 		top -= (2+frame.AckLen)*bits.OnesCount32(owed) + 2 // reports are owed: the packet leaves them room behind
 	}
-	return top - p.Overhead - hdr
+	return max(top-p.Overhead-hdr, 0)
 }
 
 // EncodeStream seals one stream-layer packet as a single datagram, its size
@@ -1425,11 +1442,15 @@ func (l *Link) nackScan(now time.Time, d *due) [][]byte {
 		d.by(at)
 	}
 	short := l.dec.Shortfalls(nackScanMax)
+	if len(short) == 0 && len(l.nacks) == 0 {
+		l.decodeMu.Unlock()
+		return nil
+	}
 	newest, _ := l.dec.Newest()
 	live := make(map[uint32]struct{}, len(short))
 	for _, s := range short {
 		live[s.Gen] = struct{}{}
-		if newest-s.Gen < 2 && (s.Unseen || s.Idle < l.harq.Settle) {
+		if newest-s.Gen < 2 && (s.Unseen || (newest == s.Gen && s.Idle < l.harq.Settle)) {
 			if !s.Unseen {
 				d.by(now.Add(l.harq.Settle - s.Idle))
 			}
@@ -1545,8 +1566,6 @@ type arrival struct {
 }
 
 func (l *Link) decode(room []Event, wire []byte, now time.Time, in bool) ([]Event, arrival, error) {
-	l.decodeMu.Lock()
-	defer l.decodeMu.Unlock()
 	open := (*crypto.Session).OpenPacket
 	if in {
 		open = (*crypto.Session).OpenPacketIn
@@ -1559,6 +1578,8 @@ func (l *Link) decode(room []Event, wire []byte, now time.Time, in bool) ([]Even
 	if in && frame.TypeOf(pl) != frame.TypeStream {
 		pl = append([]byte(nil), pl...) // what is made of any other frame may be kept
 	}
+	l.decodeMu.Lock()
+	defer l.decodeMu.Unlock()
 	return l.opened(room, pl, opened, wire, now)
 }
 
@@ -1590,7 +1611,7 @@ func (l *Link) opened(room []Event, pl []byte, packet crypto.Packet, wire []byte
 			}
 			return nil, pk, nil
 		}
-		l.pq.confirm()
+		l.pq.confirm(l.sess)
 	}
 	if l.unheard.Load() && l.unheard.CompareAndSwap(true, false) {
 		l.trip(pk.Path, now)

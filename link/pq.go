@@ -347,7 +347,7 @@ func (l *Link) pqHandle(f frame.Frame) [][]byte {
 
 // pqConfirm notes a frame that opened under the second keys: the other end has
 // them, and the responder's copy of the ciphertext is no longer needed.
-func (p *pqState) confirm() {
+func (p *pqState) confirm(sess *crypto.Session) {
 	if p.confirmed.Load() { // every packet after the first comes this way
 		return
 	}
@@ -355,6 +355,9 @@ func (p *pqState) confirm() {
 	if p.done.Load() {
 		p.out, p.answered = nil, nil
 		p.confirmed.Store(true)
+		if sess != nil {
+			sess.DropPhase0()
+		}
 	}
 	p.mu.Unlock()
 }

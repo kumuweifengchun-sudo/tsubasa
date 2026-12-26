@@ -10,9 +10,12 @@ import (
 )
 
 // GlobalIPv6 is the IPv6 global unicast space: everything a host reaches beyond
-// its own links. Routing it into the TUN is what keeps IPv6 from leaving by the
-// physical interface while a tunnel that only carries IPv4 is up.
-const GlobalIPv6 = "2000::/3"
+// its own links. ULAIPv6 covers unique local addresses (fc00::/7), which many
+// home and enterprise routers assign to local IPv6 DNS resolvers (RDNSS).
+const (
+	GlobalIPv6 = "2000::/3"
+	ULAIPv6    = "fc00::/7"
+)
 
 // The commands below are built here, apart from running them, so their shape is
 // under test on every platform.
@@ -20,20 +23,28 @@ const GlobalIPv6 = "2000::/3"
 // linuxIPv6SinkArgs is the `ip` invocation that routes GlobalIPv6 into tun (add)
 // or takes the route out again.
 func linuxIPv6SinkArgs(tun string, add bool) []string {
+	return linuxIPv6SinkPrefixArgs(GlobalIPv6, tun, add)
+}
+
+func linuxIPv6SinkPrefixArgs(prefix, tun string, add bool) []string {
 	verb := "del"
 	if add {
 		verb = "add"
 	}
-	return []string{"-6", "route", verb, GlobalIPv6, "dev", tun, "metric", "1"}
+	return []string{"-6", "route", verb, prefix, "dev", tun, "metric", "1"}
 }
 
 // windowsIPv6SinkArgs is the same for netsh; the route lives in the active store
 // only and goes when the adapter does.
 func windowsIPv6SinkArgs(tunIndex int, add bool) []string {
+	return windowsIPv6SinkPrefixArgs(GlobalIPv6, tunIndex, add)
+}
+
+func windowsIPv6SinkPrefixArgs(prefix string, tunIndex int, add bool) []string {
 	if add {
-		return []string{"interface", "ipv6", "add", "route", "prefix=" + GlobalIPv6, "interface=" + strconv.Itoa(tunIndex), "store=active"}
+		return []string{"interface", "ipv6", "add", "route", "prefix=" + prefix, "interface=" + strconv.Itoa(tunIndex), "store=active"}
 	}
-	return []string{"interface", "ipv6", "delete", "route", "prefix=" + GlobalIPv6, "interface=" + strconv.Itoa(tunIndex), "store=active"}
+	return []string{"interface", "ipv6", "delete", "route", "prefix=" + prefix, "interface=" + strconv.Itoa(tunIndex), "store=active"}
 }
 
 // linuxTunCommands are the `ip` invocations that give a TUN its addresses and

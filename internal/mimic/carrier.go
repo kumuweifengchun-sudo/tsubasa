@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ecdh"
 	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
@@ -20,6 +21,17 @@ import (
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
 )
+
+// randomX25519Pub generates an independent, mathematically valid Curve25519
+// public key (MSB == 0, on the main curve rather than the quadratic twist) for
+// standalone X25519 key_share and GREASE ECH enc fields.
+func randomX25519Pub() ([]byte, error) {
+	k, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	return k.PublicKey().Bytes(), nil
+}
 
 // The hybrid handshake carried in a browser-shaped flight, on a path that loses datagrams.
 //
@@ -331,13 +343,20 @@ func (t *Template) Open(o Opening) (*ClientHandshake, [][]byte, error) {
 		return nil, nil, err
 	}
 	var random [32]byte
-	enc := make([]byte, 32)
 	cfg := make([]byte, 1)
 	dcid := make([]byte, 8)
-	for _, b := range [][]byte{random[:], enc, cfg, dcid, ticket, token} {
+	for _, b := range [][]byte{random[:], cfg, dcid, ticket, token} {
 		if _, err := rand.Read(b); err != nil {
 			return nil, nil, err
 		}
+	}
+	enc, err := randomX25519Pub()
+	if err != nil {
+		return nil, nil, err
+	}
+	x25519Pub, err := randomX25519Pub()
+	if err != nil {
+		return nil, nil, err
 	}
 	payload := append(append([]byte(nil), init.Nonce...), init.Sealed...)
 	hybrid := append(append([]byte(nil), init.KEMKey...), init.X25519...)
@@ -345,7 +364,7 @@ func (t *Template) Open(o Opening) (*ClientHandshake, [][]byte, error) {
 		Random:     random,
 		ServerName: o.ServerName,
 		HybridKey:  hybrid,
-		X25519Key:  init.X25519,
+		X25519Key:  x25519Pub,
 		QUICParams: o.QUICParams,
 		ECHPayload: echBody(cfg[0], enc, payload),
 		Ticket:     ticket,
@@ -534,12 +553,17 @@ func (c *ClientHandshake) try(in []byte) (sess *crypto.Session, keep bool, err e
 // Server answers the flights of a hybrid handshake, for the passwords it holds.
 // It keeps the responder that remembers the ephemeral keys it has accepted, so
 // it must live as long as a flight could be replayed.
+type quicFlightPlan struct {
+	suite uint16
+	parts []flightPart
+}
+
 type Server struct {
 	psks        atomic.Pointer[[][]byte] // as the responder has them (SetKeys)
 	resp        *crypto.Responder
 	shape       Shape
 	tlsFlights  sync.Map // the shapes its answers over TCP take, []TLSFlight by the name asked for
-	quicFlights sync.Map // and the flights its answers over QUIC follow, [][]flightPart
+	quicFlights sync.Map // and the flights its answers over QUIC follow, []quicFlightPlan
 }
 
 // NewServer makes a server for the passwords psks, one per client, with the
@@ -593,7 +617,7 @@ func (s *Server) answer(datagrams [][]byte, serverSCID []byte) (flight [][]byte,
 }
 
 func (s *Server) answerFlight(datagrams [][]byte, serverSCID []byte) (flight [][]byte, sess *crypto.Session, key int, path *crypto.PathJoin, err error) {
-	stream, clientDCID, clientSCID, largest, err := openInitial(datagrams, nil, func(k InitialSecrets) InitialKeys { return k.Client })
+	stream, clientDCID, clientSCID, smallest, largest, err := openInitialRange(datagrams, nil, func(k InitialSecrets) InitialKeys { return k.Client })
 	if err != nil {
 		return nil, nil, 0, nil, fmt.Errorf("%w: %v", ErrNotOurs, err)
 	}
@@ -627,15 +651,18 @@ func (s *Server) answerFlight(datagrams [][]byte, serverSCID []byte) (flight [][
 		return nil, nil, 0, nil, ErrNotOurs
 	}
 	share, _ := hybridShareOf(ch) // ChooseGroup found it
-	x, ok := x25519ShareOf(ch)
-	if !ok || !bytes.Equal(x, share[crypto.HybridKEMKeySize:]) {
+	if _, ok := x25519ShareOf(ch); !ok {
 		return nil, nil, 0, nil, ErrNotOurs
 	}
+	x := share[crypto.HybridKEMKeySize:]
 	// The reply fills one Handshake packet. A datagram too small to hold one is
 	// refused by AcceptHybrid, before it looks at the init.
 	hsHdr := handshakeHeaderLen(clientSCID, serverSCID)
 	_, returns := ch.Extension(ExtPreSharedKey)
-	parts, replyAt := s.flightPlan(ch.ServerName(), returns, hsHdr)
+	parts, replyAt, siteSuite := s.flightPlan(ch.ServerName(), returns, hsHdr)
+	if isTLS13Suite(siteSuite) && slices.Contains(ch.CipherSuites, siteSuite) {
+		suite = siteSuite
+	}
 	chunk := parts[replyAt[0]][replyAt[1]].size - hsHdr - helloTail
 	init := &crypto.HybridInit{
 		X25519: x,
@@ -686,7 +713,13 @@ func (s *Server) answerFlight(datagrams [][]byte, serverSCID []byte) (flight [][
 	}
 	ack := []byte{FrameAck}
 	ack = appendVarint(ack, largest, 0)
-	ack = append(ack, 0, 0, 0) // no delay to speak of, no further ranges, the first range the one packet
+	ack = appendVarint(ack, uint64(1+mrand.IntN(4)), 0) // realistic small ACK delay
+	ack = append(ack, 0)                                // no further ranges
+	firstRange := uint64(0)
+	if largest >= smallest {
+		firstRange = largest - smallest
+	}
+	ack = appendVarint(ack, firstRange, 0)
 	hp, err := handshakeHP(s.key(key), init.X25519, reply.X25519)
 	if err != nil {
 		return nil, nil, 0, nil, err
@@ -750,7 +783,7 @@ func (s *Server) answerFlight(datagrams [][]byte, serverSCID []byte) (flight [][
 					if _, err := rand.Read(pkt); err != nil {
 						return nil, nil, 0, nil, err
 					}
-					pkt[0] = 0x40 | pkt[0]&0x3f // a short header's first byte
+					pkt[0] = 0x40 | pkt[0]&0x1f // a short header's first byte (spin bit 0)
 				}
 			}
 			if err != nil {
@@ -811,7 +844,7 @@ var quicServerHelloLen = sync.OnceValue(func() int {
 // been given one it can follow (SetQUICFlights), and otherwise the shortest
 // answer there is, the ServerHello and the reply, with the shape's filler after.
 // Who returns is answered without the certificate (returning).
-func (s *Server) flightPlan(name string, returns bool, hsHdr int) (parts []flightPart, replyAt [2]int) {
+func (s *Server) flightPlan(name string, returns bool, hsHdr int) (parts []flightPart, replyAt [2]int, suite uint16) {
 	defer func() {
 		if returns {
 			parts, replyAt = returning(parts)
@@ -822,21 +855,28 @@ func (s *Server) flightPlan(name string, returns bool, hsHdr int) (parts []fligh
 		plans, ok = s.quicFlights.Load("")
 	}
 	if ok {
-		flights := plans.([][]flightPart)
-		parts = flights[mrand.IntN(len(flights))]
+		flights := plans.([]quicFlightPlan)
+		plan := flights[mrand.IntN(len(flights))]
+		parts = plan.parts
 		for di, dg := range parts {
 			for pi, p := range dg {
 				if p.kind == partHandshake && p.size >= replyPacketMin(hsHdr) {
-					return parts, [2]int{di, pi}
+					return parts, [2]int{di, pi}, plan.suite
 				}
 			}
 		}
 	}
 	parts = []flightPart{{{kind: partInitial, size: s.shape.Datagram, ack: true, crypto: [][2]int{{0, 0}}}}}
-	for i := 0; i <= s.shape.Filler; i++ {
+	filler := s.shape.Filler
+	if filler == 0 {
+		// Default to 3-4 datagrams (closer to real HTTP/3 certificate chains) when
+		// no site flight shape has been learned yet.
+		filler = 1 + mrand.IntN(2)
+	}
+	for i := 0; i <= filler; i++ {
 		parts = append(parts, flightPart{{kind: partHandshake, size: s.shape.Datagram}})
 	}
-	return parts, [2]int{1, 0}
+	return parts, [2]int{1, 0}, 0
 }
 
 // returning is the flight a site answers a browser with that offers its ticket, by the one it
@@ -894,7 +934,7 @@ const ticketTaken = 6
 // server's goes whole in the packet the site's begins in. A flight the server
 // cannot follow at all is left out, and ok says whether any was taken.
 func (s *Server) SetQUICFlights(name string, sites []SiteQUIC) (ok bool) {
-	var plans [][]flightPart
+	var plans []quicFlightPlan
 	for _, site := range sites {
 		first := site.FirstFlight()
 		// Can the site's cutting of its ServerHello be followed to the byte? Its
@@ -952,7 +992,7 @@ func (s *Server) SetQUICFlights(name string, sites []SiteQUIC) (ok bool) {
 			}
 		}
 		if hello && reply && len(parts) <= 16 {
-			plans = append(plans, parts)
+			plans = append(plans, quicFlightPlan{suite: site.Suite, parts: parts})
 		}
 	}
 	if len(plans) == 0 {
@@ -986,6 +1026,28 @@ func initialPacket(keys InitialKeys, dcid, scid, token []byte, pn uint64, frames
 	return pkt, nil
 }
 
+// handshakePacketShort builds a Handshake packet with a 1-byte packet number
+// and minimal varint Length encoding, matching real Chrome/QUICHE early
+// SecondFlight packets (Finished and Handshake ACK).
+func handshakePacketShort(hp cipher.Block, dcid, scid []byte, pn uint8, payload []byte) ([]byte, error) {
+	if len(payload) < 19 { // need at least 3+16 bytes after 1-byte PN for HP sample at pnOff+4..pnOff+20
+		return nil, errors.New("mimic: short Handshake packet payload too small for HP sample")
+	}
+	pkt := []byte{0xe0} // long header, Handshake, 1-byte packet number
+	pkt = append(pkt, 0, 0, 0, 1, byte(len(dcid)))
+	pkt = append(pkt, dcid...)
+	pkt = append(pkt, byte(len(scid)))
+	pkt = append(pkt, scid...)
+	pkt = appendVarint(pkt, uint64(1+len(payload)), 0) // minimal varint length
+	pnOff := len(pkt)
+	pkt = append(pkt, pn)
+	pkt = append(pkt, payload...)
+	mask := InitialKeys{hp: hp}.headerMask(pkt[pnOff+4 : pnOff+20])
+	pkt[0] ^= mask[0] & 0x0f
+	pkt[pnOff] ^= mask[1]
+	return pkt, nil
+}
+
 // SecondFlight is what a QUIC client sends when it has its server's flight, and
 // here is sent for the look of it: a datagram of the first flight's size with an
 // Initial packet that acknowledges the server's and a Handshake packet, and a
@@ -1003,8 +1065,8 @@ func (c *ClientHandshake) SecondFlight() ([][]byte, error) {
 	}
 	ack := []byte{FrameAck}
 	ack = appendVarint(ack, c.serverPN, 0)
-	ack = append(ack, 0, 0, 0)
-	hdr := handshakeHeaderLen(c.serverSCID, nil)
+	ack = appendVarint(ack, uint64(1+c.rng.IntN(4)), 0)
+	ack = append(ack, 0, 0)
 	filler := func(n int) ([]byte, error) {
 		b := make([]byte, n)
 		_, err := rand.Read(b)
@@ -1016,7 +1078,7 @@ func (c *ClientHandshake) SecondFlight() ([][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	fin, err := handshakePacket(c.hp, c.serverSCID, nil, 1, finBody, hdr+len(finBody))
+	fin, err := handshakePacketShort(c.hp, c.serverSCID, nil, 1, finBody)
 	if err != nil {
 		return nil, err
 	}
@@ -1029,7 +1091,7 @@ func (c *ClientHandshake) SecondFlight() ([][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	hsAck, err := handshakePacket(c.hp, c.serverSCID, nil, 0, ackBody, hdr+len(ackBody))
+	hsAck, err := handshakePacketShort(c.hp, c.serverSCID, nil, 0, ackBody)
 	if err != nil {
 		return nil, err
 	}

@@ -541,10 +541,15 @@ func (c *Conn) settle(t *tally) {
 	if n == 0 {
 		return
 	}
+	clear(c.unacked[:n])
 	c.unacked = c.unacked[n:]
 	c.listed -= sent
 	c.settled += uint64(sent)
-	c.compact()
+	if len(c.unacked) == 0 {
+		c.unacked = nil
+	} else {
+		c.compact()
+	}
 }
 
 // stripesHeld takes from a report what the far end holds of each stripe.

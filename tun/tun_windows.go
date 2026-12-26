@@ -25,8 +25,8 @@ import (
 )
 
 // Ring buffer capacity for a session (bytes, power of two between Wintun's
-// documented 128 KiB and 64 MiB). 4 MiB is a good throughput/footprint balance.
-const ringCapacity = 0x400000
+// documented 128 KiB and 64 MiB). 8 MiB absorbs high-BDP bursts without drops.
+const ringCapacity = 0x800000
 
 // wintunPath is where wintun.dll is loaded from: beside the executable, by its
 // full path, and nowhere else. This process runs elevated. Loaded by bare name,
@@ -43,7 +43,6 @@ var wintunPath = func() string {
 
 var (
 	wintun                   = windows.NewLazyDLL(wintunPath)
-	kernel32                 = windows.NewLazySystemDLL("kernel32.dll")
 	procCreateAdapter        = wintun.NewProc("WintunCreateAdapter")
 	procCloseAdapter         = wintun.NewProc("WintunCloseAdapter")
 	procStartSession         = wintun.NewProc("WintunStartSession")
@@ -53,7 +52,6 @@ var (
 	procReleaseReceivePacket = wintun.NewProc("WintunReleaseReceivePacket")
 	procAllocateSendPacket   = wintun.NewProc("WintunAllocateSendPacket")
 	procSendPacket           = wintun.NewProc("WintunSendPacket")
-	procRtlMoveMemory        = kernel32.NewProc("RtlMoveMemory")
 )
 
 // Device is an open Wintun adapter + session. Read/Write carry one IP packet.
@@ -65,9 +63,11 @@ type Device struct {
 	deadlineEvent windows.Handle
 	name          string
 	deadline      atomic.Int64 // read deadline as unix-nanos, 0 = none
+	waiting       atomic.Bool  // true while Read is blocked in WaitForMultipleObjects
 	closed        atomic.Bool
 	life          sync.RWMutex // keeps session/events alive across Read and Write
-	mu            sync.Mutex   // serializes packet-ring operations
+	readMu        sync.Mutex   // serializes receive ring operations
+	writeMu       sync.Mutex   // serializes send ring operations (independent of receive ring)
 }
 
 // Ready says what an adapter needs here and does not have.
@@ -145,26 +145,28 @@ func (d *Device) Read(p []byte) (int, error) {
 		if d.closed.Load() {
 			return 0, os.ErrClosed
 		}
-		d.mu.Lock()
+		d.readMu.Lock()
 		var size uint32
 		r1, _, e := procReceivePacket.Call(d.session, uintptr(unsafe.Pointer(&size)))
 		if r1 != 0 {
 			if uint64(size) > uint64(len(p)) {
 				procReleaseReceivePacket.Call(d.session, r1)
-				d.mu.Unlock()
+				d.readMu.Unlock()
 				return 0, io.ErrShortBuffer
 			}
 			n := copyFromRing(p, r1, size)
 			procReleaseReceivePacket.Call(d.session, r1)
-			d.mu.Unlock()
+			d.readMu.Unlock()
 			return n, nil
 		}
-		d.mu.Unlock()
+		d.readMu.Unlock()
 		if !isErrno(e, windows.ERROR_NO_MORE_ITEMS) {
 			return 0, fmt.Errorf("tun: wintun receive: %w", e)
 		}
 		// Ring empty: wait for data, a close, or the deadline.
+		d.waiting.Store(true)
 		s, err := windows.WaitForMultipleObjects([]windows.Handle{d.readEvent, d.closeEvent, d.deadlineEvent}, false, d.waitMS())
+		d.waiting.Store(false)
 		if err != nil {
 			return 0, fmt.Errorf("tun: wait: %w", err)
 		}
@@ -198,8 +200,8 @@ func (d *Device) Write(p []byte) (int, error) {
 	if len(p) > 0xffff {
 		return 0, fmt.Errorf("tun: packet length %d exceeds IPv4 maximum", len(p))
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 	r1, _, e := procAllocateSendPacket.Call(d.session, uintptr(len(p)))
 	if r1 == 0 {
 		if isErrno(e, windows.ERROR_BUFFER_OVERFLOW) {
@@ -212,6 +214,8 @@ func (d *Device) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// copyFromRing copies n bytes directly from the Wintun receive ring using pure
+// Go memmove instead of crossing the Windows DLL syscall boundary per packet.
 func copyFromRing(dst []byte, src uintptr, n uint32) int {
 	if int(n) > len(dst) {
 		n = uint32(len(dst))
@@ -219,15 +223,14 @@ func copyFromRing(dst []byte, src uintptr, n uint32) int {
 	if n == 0 {
 		return 0
 	}
-	procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&dst[0])), src, uintptr(n))
-	return int(n)
+	return copy(dst, unsafe.Slice((*byte)(unsafe.Pointer(src)), n))
 }
 
 func copyToRing(dst uintptr, src []byte) {
 	if len(src) == 0 {
 		return
 	}
-	procRtlMoveMemory.Call(dst, uintptr(unsafe.Pointer(&src[0])), uintptr(len(src)))
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(dst)), len(src)), src)
 }
 
 // SetReadDeadline bounds a blocked Read so callers can re-check their context.
@@ -237,13 +240,17 @@ func (d *Device) SetReadDeadline(t time.Time) error {
 	if d.closed.Load() {
 		return os.ErrClosed
 	}
-	if t.IsZero() {
-		d.deadline.Store(0)
-	} else {
-		d.deadline.Store(t.UnixNano())
+	var ns int64
+	if !t.IsZero() {
+		ns = t.UnixNano()
 	}
-	if err := windows.SetEvent(d.deadlineEvent); err != nil {
-		return fmt.Errorf("tun: wake deadline wait: %w", err)
+	old := d.deadline.Swap(ns)
+	// Only signal the kernel event if Read is currently blocked or the deadline
+	// was shortened/cleared, avoiding a kernel SetEvent syscall on every packet.
+	if d.waiting.Load() || ns == 0 || (old != 0 && ns < old) {
+		if err := windows.SetEvent(d.deadlineEvent); err != nil {
+			return fmt.Errorf("tun: wake deadline wait: %w", err)
+		}
 	}
 	return nil
 }
@@ -256,12 +263,14 @@ func (d *Device) Close() error {
 	_ = windows.SetEvent(d.closeEvent) // wake a blocked Read first
 	d.life.Lock()
 	defer d.life.Unlock()
-	d.mu.Lock()
+	d.readMu.Lock()
+	d.writeMu.Lock()
 	procEndSession.Call(d.session)
 	procCloseAdapter.Call(d.adapter)
 	d.session = 0
 	d.adapter = 0
-	d.mu.Unlock()
+	d.writeMu.Unlock()
+	d.readMu.Unlock()
 	_ = windows.CloseHandle(d.closeEvent)
 	_ = windows.CloseHandle(d.deadlineEvent)
 	return nil

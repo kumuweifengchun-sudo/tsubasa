@@ -51,6 +51,7 @@ type careful struct {
 	state    crState
 	hint     Resume
 	until    time.Time // the unvalidated round trip ends
+	valAt    time.Time // when validating began, for conservative timeout exit
 	sent     float64   // bytes sent unvalidated
 	fate     phaseFate // what became of them
 	maxRTT   time.Duration
@@ -101,9 +102,49 @@ func (b *Rate) crCheck(now time.Time, waiting int) {
 			cr.until, cr.jumpedAt = now.Add(b.minRTT), now // what waits may not go yet: the round trip begins with what does
 		} else if !now.Before(cr.until) {
 			cr.state = crValidating
+			cr.valAt = now
 			b.crJudge() // a short burst is all accounted for by now, and nothing else would judge it
 		}
+	case crValidating:
+		b.crCheckTimeout(now)
 	}
+}
+
+// crCheckTimeout conservatively ends crValidating if unvalidated packets were
+// lost or evicted and accounting cannot reach cr.sent within a bounded window.
+func (b *Rate) crCheckTimeout(now time.Time) {
+	cr := &b.cr
+	if cr.state != crValidating || cr.valAt.IsZero() {
+		return
+	}
+	wait := max(2*b.minRTT, 200*time.Millisecond)
+	if now.Sub(cr.valAt) < wait {
+		return
+	}
+	total := cr.fate.lost + cr.fate.delivered
+	if total <= 0 {
+		if cr.hint.Loss > 0 && b.fateRuns == 1 && b.lossDown == cr.hint.Loss {
+			b.lossDown, b.fateRuns = 0, 0
+		}
+		b.retreat(0)
+		cr.state, cr.outcome = crDone, "retreated: validation timed out"
+		return
+	}
+	loss := cr.fate.lost / total
+	queue := b.minRTT > 0 && cr.maxRTT > time.Duration(float64(b.minRTT)*crQueueRTT)+10*time.Millisecond
+	usual := max(cr.hint.Loss, cr.hint.Seen)
+	if total < cr.sent*0.5 || loss > usual+max(crExcessLoss, usual/2) || queue {
+		b.retreat(crRetreatShare * cr.fate.delivered / max(cr.until.Sub(cr.jumpedAt), b.minRTT).Seconds())
+		cr.outcome = "retreated: validation timed out"
+	} else {
+		ceiling := cr.hint.Bandwidth
+		if cr.hint.More {
+			ceiling = 0
+		}
+		b.resumeStartup(ceiling)
+		cr.outcome = "validated"
+	}
+	cr.state = crDone
 }
 
 // sendPhase is the bucket a packet sent now is counted in.

@@ -85,7 +85,7 @@ func New(site string, out func([]byte) error) (*Stack, error) {
 	sack := tcpip.TCPSACKEnabled(true)
 	cc := tcpip.CongestionControlOption("cubic")
 	moderate := tcpip.TCPModerateReceiveBufferOption(true)
-	rcv := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4096, Default: recvBuffer, Max: recvBuffer}
+	rcv := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4096, Default: 128 << 10, Max: recvBuffer}
 	for _, o := range []tcpip.SettableTransportProtocolOption{&sack, &cc, &moderate, &rcv} {
 		if err := st.SetTransportProtocolOption(tcp.ProtocolNumber, o); err != nil {
 			return nil, tcpErr("TCP option", err)

@@ -28,10 +28,11 @@ type Buffer struct {
 	head  uint32 // next sequence to deliver
 	ring  []slot // the slot of sequence s is ring[s&mask]
 	mask  uint32
-	held  int       // slots filled
-	span  uint32    // the filled slots lie in [head, head+span)
-	since time.Time // when the oldest of the held arrived: the head has been waited for since
-	hold  time.Duration
+	held     int       // slots filled
+	span     uint32    // the filled slots lie in [head, head+span)
+	since    time.Time // when the oldest of the held arrived: the head has been waited for since
+	sinceSeq uint32    // sequence number owning since
+	hold     time.Duration
 
 	late      time.Duration        // how long a skipped sequence may still be delivered (0: never)
 	skipped   map[uint32]time.Time // sequences given up on, and when
@@ -89,8 +90,8 @@ func (b *Buffer) Push(seq uint32, payload []byte, now time.Time, emit func([]byt
 			return // a duplicate of one held
 		}
 		*s = slot{payload, now, true}
-		if b.held == 0 {
-			b.since = now
+		if b.held == 0 || now.Before(b.since) {
+			b.since, b.sinceSeq = now, seq
 		}
 		b.held++
 		b.span = max(b.span, d+1)
@@ -174,10 +175,14 @@ func (b *Buffer) skipTo(to uint32, now time.Time, emit func([]byte)) {
 // retire delivers the packets at the head for as long as its slot is filled,
 // and has since follow what is still held.
 func (b *Buffer) retire(emit func([]byte)) {
+	needRescan := false
 	for b.span > 0 {
 		s := &b.ring[b.head&b.mask]
 		if !s.full {
 			break
+		}
+		if b.head == b.sinceSeq {
+			needRescan = true
 		}
 		emit(s.payload)
 		*s = slot{}
@@ -189,12 +194,16 @@ func (b *Buffer) retire(emit func([]byte)) {
 		b.span, b.since = 0, time.Time{}
 		return
 	}
+	if !needRescan && !b.since.IsZero() && b.ring[b.sinceSeq&b.mask].full {
+		return
+	}
 	// The oldest of what is still held: the head is waited for from when the
 	// first packet behind it arrived.
 	first := true
 	for i := uint32(0); i < b.span; i++ {
-		if s := &b.ring[(b.head+i)&b.mask]; s.full && (first || s.at.Before(b.since)) {
-			b.since, first = s.at, false
+		seq := b.head + i
+		if s := &b.ring[seq&b.mask]; s.full && (first || s.at.Before(b.since)) {
+			b.since, b.sinceSeq, first = s.at, seq, false
 		}
 	}
 }

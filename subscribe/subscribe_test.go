@@ -143,10 +143,13 @@ func TestParseSubscriptionRejectsTooManyNodes(t *testing.T) {
 func TestFetch(t *testing.T) {
 	body := base64.StdEncoding.EncodeToString([]byte(
 		"tsubasa://a@h1:443#Tokyo\ntsubasa://b@h2:443#Osaka\n"))
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(body))
 	}))
 	defer srv.Close()
+	prev := fetchHTTPClient
+	fetchHTTPClient = srv.Client()
+	defer func() { fetchHTTPClient = prev }()
 
 	nodes, err := Fetch(context.Background(), srv.URL)
 	if err != nil {
@@ -157,11 +160,28 @@ func TestFetch(t *testing.T) {
 	}
 }
 
+func TestFetchRejectsInsecureAndPrivate(t *testing.T) {
+	if _, err := Fetch(context.Background(), "http://example.com/sub"); err == nil {
+		t.Fatal("expected plaintext http:// fetch to be rejected")
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("tsubasa://a@h1:443#Tokyo\n"))
+	}))
+	defer srv.Close()
+	// Default hardened client must refuse dialing loopback 127.0.0.1.
+	if _, err := Fetch(context.Background(), srv.URL); err == nil {
+		t.Fatal("expected loopback fetch to be refused by SSRF guard")
+	}
+}
+
 func TestFetchRejectsOversizedBody(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(strings.Repeat("x", maxSubscriptionBody+1)))
 	}))
 	defer srv.Close()
+	prev := fetchHTTPClient
+	fetchHTTPClient = srv.Client()
+	defer func() { fetchHTTPClient = prev }()
 
 	if _, err := Fetch(context.Background(), srv.URL); err == nil {
 		t.Fatal("expected oversized subscription error")

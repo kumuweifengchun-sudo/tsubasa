@@ -110,11 +110,18 @@ func SinkIPv6(tunName string) (func(), error) {
 	if err := validateInterfaceName(tunName); err != nil {
 		return nil, err
 	}
-	r := routeSpec{prefix: "2000::/3", iface: tunName}
+	r := routeSpec{prefix: GlobalIPv6, iface: tunName}
 	if err := ribWrite(r, false); err != nil {
 		return nil, err
 	}
-	return func() { _ = ribWrite(r, true) }, nil
+	ula := routeSpec{prefix: ULAIPv6, iface: tunName}
+	ulaAdded := ribWrite(ula, false) == nil
+	return func() {
+		if ulaAdded {
+			_ = ribWrite(ula, true)
+		}
+		_ = ribWrite(r, true)
+	}, nil
 }
 
 // NewHostRoutes keeps single addresses in or out of the tunnel (the names

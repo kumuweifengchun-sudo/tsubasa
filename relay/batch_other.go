@@ -15,3 +15,11 @@ func newBatchWriter(packetWire) *batchWriter { return nil }
 func (b *batchWriter) write([][]byte, []*net.UDPAddr, bool) error { return nil }
 
 func (b *batchWriter) takeRefusal() error { return nil }
+
+const hasClientBatch = false
+
+type clientBatchWriter struct{}
+
+func (b *clientBatchWriter) write([]*net.UDPConn, [][]byte, bool) error { return nil }
+
+func (b *clientBatchWriter) takeRefusal() error { return nil }

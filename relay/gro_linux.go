@@ -53,6 +53,59 @@ func (g *groConn) Read(p []byte) (int, error) {
 	return copy(p, d), nil
 }
 
+func unwrapGRO(w wireConn) (*net.UDPConn, bool) {
+	if g, ok := w.(*groConn); ok {
+		return g.UDPConn, true
+	}
+	return nil, false
+}
+
+// groPacketWire is the server-side UDP_GRO reader for unconnected UDP sockets:
+// bursts of same-sized datagrams from the same peer are coalesced by the kernel
+// into one ReadMsgUDPAddrPort syscall and handed to recvLoop one datagram at a
+// time without re-allocating *net.UDPAddr per segment.
+type groPacketWire struct {
+	*net.UDPConn
+	buf  []byte
+	left []byte
+	size int
+	addr *net.UDPAddr
+	oob  [64]byte
+}
+
+func coalescedPacketWire(w packetWire) packetWire {
+	c, ok := w.(*net.UDPConn)
+	if !ok {
+		return w
+	}
+	rc, err := c.SyscallConn()
+	if err != nil {
+		return w
+	}
+	var refused error
+	if err := rc.Control(func(fd uintptr) { refused = unix.SetsockoptInt(int(fd), unix.SOL_UDP, unix.UDP_GRO, 1) }); err != nil || refused != nil {
+		return w
+	}
+	return &groPacketWire{UDPConn: c, buf: make([]byte, 1<<16)}
+}
+
+func (g *groPacketWire) ReadFromUDP(p []byte) (int, *net.UDPAddr, error) {
+	if len(g.left) == 0 {
+		n, oobn, _, ap, err := g.ReadMsgUDPAddrPort(g.buf, g.oob[:])
+		if err != nil {
+			return 0, nil, err
+		}
+		g.left, g.size = g.buf[:n], n
+		if size := segmentSize(g.oob[:oobn]); size > 0 {
+			g.size = size
+		}
+		g.addr = net.UDPAddrFromAddrPort(ap)
+	}
+	d := g.left[:min(g.size, len(g.left))]
+	g.left = g.left[len(d):]
+	return copy(p, d), g.addr, nil
+}
+
 // segmentSize is the size of the datagrams a read holds, as its control
 // messages say it: 0 when it is one alone.
 func segmentSize(oob []byte) int {

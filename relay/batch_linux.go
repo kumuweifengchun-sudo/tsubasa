@@ -195,3 +195,123 @@ func sameAddr(a, b *net.UDPAddr) bool {
 func gsoRefused(err error) bool {
 	return errors.Is(err, unix.EIO) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EMSGSIZE)
 }
+
+const hasClientBatch = true
+
+type clientBatchConn struct {
+	v4    *ipv4.PacketConn
+	v6    *ipv6.PacketConn
+	noGSO bool
+}
+
+// clientBatchWriter sends client stream batches over connected UDP sockets
+// using sendmmsg and UDP_SEGMENT GSO, supporting reconnects and multipath.
+type clientBatchWriter struct {
+	byConn  map[*net.UDPConn]*clientBatchConn
+	msgs    []ipv4.Message
+	oob     []byte
+	refused error
+}
+
+func (b *clientBatchWriter) connFor(c *net.UDPConn) *clientBatchConn {
+	if b.byConn == nil {
+		b.byConn = make(map[*net.UDPConn]*clientBatchConn, 4)
+	}
+	if bc, ok := b.byConn[c]; ok {
+		return bc
+	}
+	if len(b.byConn) >= 16 {
+		clear(b.byConn)
+	}
+	la, _ := c.LocalAddr().(*net.UDPAddr)
+	bc := &clientBatchConn{}
+	if la != nil && la.IP.To4() != nil {
+		bc.v4 = ipv4.NewPacketConn(c)
+	} else {
+		bc.v6 = ipv6.NewPacketConn(c)
+	}
+	b.byConn[c] = bc
+	return bc
+}
+
+func (b *clientBatchWriter) write(conns []*net.UDPConn, bufs [][]byte, segment bool) error {
+	for i := 0; i < len(bufs); {
+		j := i + 1
+		for j < len(bufs) && conns[j] == conns[i] {
+			j++
+		}
+		bc := b.connFor(conns[i])
+		if err := b.writeOne(bc, bufs[i:j], segment); err != nil {
+			return err
+		}
+		i = j
+	}
+	return nil
+}
+
+func (b *clientBatchWriter) writeOne(bc *clientBatchConn, bufs [][]byte, segment bool) error {
+	if !segment || bc.noGSO {
+		return b.send(bc, bufs, false)
+	}
+	err := b.send(bc, bufs, true)
+	if err != nil && !bc.noGSO && gsoRefused(err) {
+		err2 := b.send(bc, bufs, false)
+		if err2 == nil {
+			bc.noGSO, b.refused = true, err
+		}
+		return err2
+	}
+	return err
+}
+
+func (b *clientBatchWriter) takeRefusal() error {
+	err := b.refused
+	b.refused = nil
+	return err
+}
+
+func (b *clientBatchWriter) send(bc *clientBatchConn, bufs [][]byte, gso bool) error {
+	b.msgs = b.msgs[:0]
+	b.oob = b.oob[:0]
+	space := unix.CmsgSpace(2)
+	for i := 0; i < len(bufs); {
+		j := i + 1
+		if gso && len(bufs[i]) >= gsoMinSize {
+			size, total := len(bufs[i]), len(bufs[i])
+			for j < len(bufs) && j-i < gsoMaxSegments &&
+				len(bufs[j]) <= size && len(bufs[j]) >= gsoMinSize && total+len(bufs[j]) <= gsoMaxBytes {
+				total += len(bufs[j])
+				j++
+				if len(bufs[j-1]) < size {
+					break
+				}
+			}
+		}
+		m := ipv4.Message{Buffers: bufs[i:j:j]}
+		if j-i > 1 {
+			start := len(b.oob)
+			b.oob = append(b.oob, make([]byte, space)...)
+			putSegmentSize(b.oob[start:], len(bufs[i]))
+			m.OOB = b.oob[start : start+space : start+space]
+		}
+		b.msgs = append(b.msgs, m)
+		i = j
+	}
+	ms := b.msgs
+	for len(ms) > 0 {
+		var n int
+		var err error
+		if bc.v4 != nil {
+			n, err = bc.v4.WriteBatch(ms, 0)
+		} else {
+			n, err = bc.v6.WriteBatch(ms, 0)
+		}
+		if err != nil {
+			clear(b.msgs)
+			return err
+		}
+		ms = ms[n:]
+	}
+	clear(b.msgs)
+	return nil
+}

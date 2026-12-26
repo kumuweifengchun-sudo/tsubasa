@@ -108,7 +108,13 @@ func SinkIPv6(tunName string) (func(), error) {
 	if err := netshRun(windowsIPv6SinkArgs(idx, true)...); err != nil {
 		return nil, err
 	}
-	return func() { _ = netshRun(windowsIPv6SinkArgs(idx, false)...) }, nil
+	ulaAdded := netshRun(windowsIPv6SinkPrefixArgs(ULAIPv6, idx, true)...) == nil
+	return func() {
+		if ulaAdded {
+			_ = netshRun(windowsIPv6SinkPrefixArgs(ULAIPv6, idx, false)...)
+		}
+		_ = netshRun(windowsIPv6SinkArgs(idx, false)...)
+	}, nil
 }
 
 // SetupDNS gives the TUN adapter servers as its resolvers and the lowest

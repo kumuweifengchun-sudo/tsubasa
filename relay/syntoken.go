@@ -23,8 +23,10 @@ import (
 // address in its time is a replay. Any other SYN is a stranger's; a prober's
 // gets through one time in 65 536, to a handshake that does not authenticate.
 const (
-	synMinute = 60 // seconds a token is made for
-	synSkew   = 2  // minutes either way a server takes: the handshake's 120 s
+	synMinute         = 60 // seconds a token is made for
+	synSkew           = 2  // minutes either way a server takes: the handshake's 120 s
+	synRetransmitSecs = 3  // same-source SYN retransmit window; beyond this even same-source replay is rejected
+	maxUsedSynTokens  = 8192
 )
 
 // synKey is the key a password's tokens are made with.
@@ -63,8 +65,9 @@ type synGate struct {
 }
 
 type synUse struct {
-	from  netip.AddrPort
-	until int64 // Unix seconds
+	from   netip.AddrPort
+	seenAt int64 // Unix seconds when first accepted
+	until  int64 // Unix seconds
 }
 
 func newSynGate(psks [][]byte) *synGate {
@@ -100,14 +103,24 @@ func (g *synGate) admit(isn uint32, from netip.AddrPort, now time.Time) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	t := now.Unix()
-	if u, seen := g.used[isn]; seen && u.until >= t && u.from != from {
-		return false // a replay from somewhere else
+	if u, seen := g.used[isn]; seen && u.until >= t {
+		// Reject replays from any other source, and also same-source replays past
+		// the brief TCP SYN retransmit window so probes cannot use replay oracles.
+		if u.from != from || t-u.seenAt > synRetransmitSecs {
+			return false
+		}
+		return true
 	}
-	for k, u := range g.used {
-		if u.until < t {
-			delete(g.used, k)
+	if len(g.used) >= maxUsedSynTokens {
+		for k, u := range g.used {
+			if u.until < t {
+				delete(g.used, k)
+			}
+		}
+		if len(g.used) >= maxUsedSynTokens {
+			return false
 		}
 	}
-	g.used[isn] = synUse{from: from, until: t + (2*synSkew+1)*synMinute}
+	g.used[isn] = synUse{from: from, seenAt: t, until: t + (2*synSkew+1)*synMinute}
 	return true
 }

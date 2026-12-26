@@ -20,7 +20,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+	"unicode"
 )
 
 const (
@@ -89,6 +91,20 @@ func ParseURI(s string) (Node, error) {
 		if suffix, ok := u.User.Password(); ok {
 			n.Password += ":" + suffix
 		}
+	}
+	if n.Password != "" && hasControlChar(n.Password) {
+		return Node{}, fmt.Errorf("subscribe: control character in password")
+	}
+	if n.IP != "" {
+		if _, err := netip.ParsePrefix(n.IP); err != nil {
+			return Node{}, fmt.Errorf("subscribe: bad ip %q: %w", n.IP, err)
+		}
+	}
+	if n.SNI != "" && !validHostname(n.SNI) {
+		return Node{}, fmt.Errorf("subscribe: bad sni %q", n.SNI)
+	}
+	if hasControlChar(n.Name) {
+		return Node{}, fmt.Errorf("subscribe: control character in node name")
 	}
 	if n.Transport == "" {
 		n.Transport = "udp"
@@ -222,16 +238,90 @@ func ParseSubscription(body []byte) ([]Node, error) {
 	return nodes, nil
 }
 
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func validHostname(h string) bool {
+	if len(h) == 0 || len(h) > 253 {
+		return false
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// fetchHTTPClient is the default hardened HTTP client used by Fetch. Tests may
+// replace it to exercise local httptest servers.
+var (
+	fetchHTTPClient    *http.Client
+	fetchAllowInsecure bool
+)
+
+func safeFetchClient() *http.Client {
+	if fetchHTTPClient != nil {
+		return fetchHTTPClient
+	}
+	cgnat := netip.MustParsePrefix("100.64.0.0/10")
+	dialer := &net.Dialer{
+		Timeout: 10 * time.Second,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			ap, err := netip.ParseAddrPort(address)
+			if err != nil {
+				return err
+			}
+			a := ap.Addr().Unmap()
+			if a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsMulticast() || a.IsUnspecified() || cgnat.Contains(a) {
+				return fmt.Errorf("subscribe: refusing fetch to non-public address %v", a)
+			}
+			return nil
+		},
+	}
+	tr := &http.Transport{
+		DialContext:         dialer.DialContext,
+		TLSHandshakeTimeout: 10 * time.Second,
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   15 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("subscribe: too many redirects")
+			}
+			if !fetchAllowInsecure && req.URL.Scheme != "https" {
+				return fmt.Errorf("subscribe: refusing redirect to non-https scheme %q", req.URL.Scheme)
+			}
+			return nil
+		},
+	}
+}
+
 // Fetch downloads a subscription URL and parses it.
 func Fetch(ctx context.Context, subURL string) ([]Node, error) {
+	u, err := url.Parse(strings.TrimSpace(subURL))
+	if err != nil {
+		return nil, err
+	}
+	if !fetchAllowInsecure && u.Scheme != "https" {
+		return nil, fmt.Errorf("subscribe: subscription URL must use https:// (got %q)", u.Scheme)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, subURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "yamabiko")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := safeFetchClient().Do(req)
 	if err != nil {
 		return nil, err
 	}

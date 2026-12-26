@@ -44,8 +44,32 @@ func Serve(addr string, statsFn func() relay.Stats, hopsFn func() []link.HopStat
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(jsonSnapshot(statsFn(), hops(hopsFn)))
 	})
+	loopbackOnly := false
+	if ta, ok := ln.Addr().(*net.TCPAddr); ok && ta.IP.IsLoopback() {
+		loopbackOnly = true
+	}
+	guarded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if loopbackOnly {
+			if r.Header.Get("Origin") != "" {
+				http.Error(w, "cross-origin refused", http.StatusForbidden)
+				return
+			}
+			if r.Host != "" && r.Host != "localhost" && !strings.HasPrefix(r.Host, "localhost:") {
+				h := r.Host
+				if host, _, err := net.SplitHostPort(h); err == nil {
+					h = host
+				}
+				h = strings.Trim(h, "[]")
+				if ip := net.ParseIP(h); ip == nil || !ip.IsLoopback() {
+					http.Error(w, "invalid Host header", http.StatusForbidden)
+					return
+				}
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
 	srv := &http.Server{
-		Handler:           mux,
+		Handler:           guarded,
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      5 * time.Second,
 		IdleTimeout:       30 * time.Second,

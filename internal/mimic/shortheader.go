@@ -10,7 +10,6 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
-
 	"github.com/AFK-in-RL/tsubasa/crypto"
 )
 
@@ -196,7 +195,7 @@ func (d *DataShaper) WrapIn(b []byte, at int) []byte {
 	for i := range d.inner {
 		pkt[i] ^= m[i]
 	}
-	b[0] = 0x40 | m[d.inner]&0x3f // short header, fixed bit; the rest as if masked, by a byte of the mask that hides nothing else
+	b[0] = 0x40 | m[d.inner]&0x1f // short header, fixed bit, spin bit 0 (RFC 9000)
 	return b
 }
 

@@ -3,6 +3,9 @@
 package main
 
 import (
+	"crypto/hmac"
+	crand "crypto/rand"
+	"crypto/sha256"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -38,12 +41,25 @@ func loadPeers(path string) ([]relay.Peer, error) {
 	}
 	derived.Lock()
 	defer derived.Unlock()
-	keys := map[string][]byte{}
+	if !derived.hasKey {
+		_, _ = crand.Read(derived.macKey[:])
+		derived.hasKey = true
+	}
+	mac := func(pw string) (tag [32]byte) {
+		h := hmac.New(sha256.New, derived.macKey[:])
+		_, _ = h.Write([]byte(pw))
+		h.Sum(tag[:0])
+		return tag
+	}
+	keys := map[[32]byte][]byte{}
 	var fresh []string
+	var freshTags [][32]byte
 	peers, err := peersFromDoc(d, func(pw string) []byte {
-		if _, seen := keys[pw]; !seen {
-			if keys[pw] = derived.keys[pw]; keys[pw] == nil {
+		tag := mac(pw)
+		if _, seen := keys[tag]; !seen {
+			if keys[tag] = derived.keys[tag]; keys[tag] == nil {
 				fresh = append(fresh, pw)
+				freshTags = append(freshTags, tag)
 			}
 		}
 		return nil
@@ -55,19 +71,20 @@ func loadPeers(path string) ([]relay.Peer, error) {
 		return nil, fmt.Errorf("peers: %d clients, at most %d", len(peers), relay.MaxClients)
 	}
 	for i, k := range derivePSKs(fresh...) {
-		keys[fresh[i]] = k
+		keys[freshTags[i]] = k
 	}
 	derived.keys = keys
-	return peersFromDoc(d, func(pw string) []byte { return keys[pw] })
+	return peersFromDoc(d, func(pw string) []byte { return keys[mac(pw)] })
 }
 
-// derived is the key of each password in the file as it was last read: read
-// again, the file costs a derivation for each that is new. Sixty-four of them
-// kept two processors busy for seconds, and everyone the server serves waited
-// behind that.
+// derived is the key of each password in the file as it was last read, keyed
+// by a per-process random-keyed HMAC so plaintext passwords are not retained
+// in heap memory across reloads.
 var derived struct {
 	sync.Mutex
-	keys map[string][]byte
+	macKey [32]byte
+	hasKey bool
+	keys   map[[32]byte][]byte
 }
 
 var derivePSKs = crypto.DerivePSKs // tests count what it is asked for

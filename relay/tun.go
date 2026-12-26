@@ -17,9 +17,10 @@ import (
 // while tsubasa stays unreliable (FEC, no retransmit) -- TCP over a FEC-improved
 // lossy link, no TCP-over-TCP meltdown.
 type tunApp struct {
-	dev *tun.Device
-	buf []byte
-	v6  *tun.Refuser6 // non-nil: IPv6 is refused here, not tunnelled (Config.BlockIPv6)
+	dev      *tun.Device
+	buf      []byte
+	v6       *tun.Refuser6 // non-nil: IPv6 is refused here, not tunnelled (Config.BlockIPv6)
+	deadline time.Time     // amortized read deadline (avoids per-packet SetEvent on Windows)
 }
 
 func (t *tunApp) ReadPacket() ([]byte, error) {
@@ -44,7 +45,10 @@ func (t *tunApp) ReadPacket() ([]byte, error) {
 }
 
 // WakeRead ends the wait of a ReadPacket under way.
-func (t *tunApp) WakeRead() { _ = t.dev.SetReadDeadline(time.Now()) }
+func (t *tunApp) WakeRead() {
+	t.deadline = time.Time{}
+	_ = t.dev.SetReadDeadline(time.Now())
+}
 
 // TunPacketIO is dev as a client's application side, as cfg has it: its
 // Router sees every packet, and with BlockIPv6 its IPv6 is refused there.

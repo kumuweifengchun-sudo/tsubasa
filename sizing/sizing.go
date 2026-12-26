@@ -103,14 +103,43 @@ func (p Params) Validate() error {
 // Every returned chunk is guaranteed to produce a wire length that is both
 // <= MaxWire and outside the forbidden window (assuming Validate passes).
 func (p Params) Plan(app int) ([]Chunk, error) {
+	return p.PlanInto(app, nil)
+}
+
+// PlanSingle returns the PadTo plaintext length if app fits in a single
+// unfragmented DATA frame (zero allocations, used by stream packets).
+func (p Params) PlanSingle(app int) (padTo int, ok bool) {
+	if app < 0 {
+		return 0, false
+	}
+	plain := p.DataHdr + app
+	wire := p.Wire(plain)
+	if wire <= p.MaxWire && !p.inWin(wire) {
+		return plain, true
+	}
+	padTargetWire := p.Win.Hi + 1
+	if p.inWin(wire) && wire <= p.MaxWire && p.Policy != Split && p.Win.active() && padTargetWire <= p.MaxWire {
+		padPlain := padTargetWire - p.Overhead
+		if padPlain < plain {
+			padPlain = plain
+		}
+		return padPlain, true
+	}
+	return 0, false
+}
+
+// PlanInto appends the datagrams needed to carry app bytes into dst[:0],
+// avoiding heap allocation when the caller provides stack backing storage.
+func (p Params) PlanInto(app int, dst []Chunk) ([]Chunk, error) {
 	if app < 0 {
 		return nil, fmt.Errorf("sizing: negative app length %d", app)
 	}
+	dst = dst[:0]
 	// Candidate: a single DATA frame, no padding.
 	plain := p.DataHdr + app
 	wire := p.Wire(plain)
 	if wire <= p.MaxWire && !p.inWin(wire) {
-		return []Chunk{{Off: 0, Len: app, Frag: false, PadTo: plain}}, nil
+		return append(dst, Chunk{Off: 0, Len: app, Frag: false, PadTo: plain}), nil
 	}
 
 	padTargetWire := p.Win.Hi + 1
@@ -120,7 +149,7 @@ func (p Params) Plan(app int) ([]Chunk, error) {
 	if p.inWin(wire) && wire <= p.MaxWire {
 		switch {
 		case p.Policy == Split:
-			return p.split(app)
+			return p.splitInto(app, dst)
 		case p.Policy == PadUp && !canPadUp:
 			return nil, fmt.Errorf("sizing: pad-up impossible, window [%d,%d] reaches MaxWire %d",
 				p.Win.Lo, p.Win.Hi, p.MaxWire)
@@ -129,21 +158,21 @@ func (p Params) Plan(app int) ([]Chunk, error) {
 			if padPlain < plain {
 				padPlain = plain
 			}
-			return []Chunk{{Off: 0, Len: app, Frag: false, PadTo: padPlain}}, nil
+			return append(dst, Chunk{Off: 0, Len: app, Frag: false, PadTo: padPlain}), nil
 		default: // Auto, window reaches MTU -> must split down
-			return p.split(app)
+			return p.splitInto(app, dst)
 		}
 	}
 
 	// Otherwise the single frame is simply too big for the MTU: split.
-	return p.split(app)
+	return p.splitInto(app, dst)
 }
 
-// split chops the app payload into FRAG chunks, each landing at a legal wire
-// size. When the window sits below the MTU we pack chunks just under the MTU
-// (above the window, few packets); when the window reaches the MTU we keep
-// every chunk below the window instead.
-func (p Params) split(app int) ([]Chunk, error) {
+// splitInto chops the app payload into FRAG chunks, each landing at a legal wire
+// size. When a greedy split would drop the last chunk inside the forbidden
+// window, it tries balanced chunk sizes first to clear the window with zero
+// padding and the same packet count.
+func (p Params) splitInto(app int, dst []Chunk) ([]Chunk, error) {
 	var target int
 	switch {
 	case p.Win.active() && p.Win.Hi < p.MaxWire:
@@ -159,19 +188,44 @@ func (p Params) split(app int) ([]Chunk, error) {
 			target, p.Overhead, p.FragHdr)
 	}
 
-	var chunks []Chunk
+	if app == 0 { // an empty datagram must still dodge the window
+		return append(dst, Chunk{Off: 0, Len: 0, Frag: true, PadTo: p.fragPadTo(p.FragHdr)}), nil
+	}
+
+	numChunks := (app + perChunk - 1) / perChunk
+	if numChunks >= 2 && p.Win.active() {
+		tail := app - (numChunks-1)*perChunk
+		if p.inWin(p.Wire(p.FragHdr + tail)) {
+			base := app / numChunks
+			extra := app % numChunks
+			hiChunk := base
+			if extra > 0 {
+				hiChunk++
+			}
+			if hiChunk <= perChunk && !p.inWin(p.Wire(p.FragHdr+base)) && !p.inWin(p.Wire(p.FragHdr+hiChunk)) {
+				off := 0
+				for i := 0; i < numChunks; i++ {
+					n := base
+					if i < extra {
+						n++
+					}
+					dst = append(dst, Chunk{Off: off, Len: n, Frag: true, PadTo: p.FragHdr + n})
+					off += n
+				}
+				return dst, nil
+			}
+		}
+	}
+
 	for off := 0; off < app; off += perChunk {
 		n := perChunk
 		if off+n > app {
 			n = app - off
 		}
 		plain := p.FragHdr + n
-		chunks = append(chunks, Chunk{Off: off, Len: n, Frag: true, PadTo: p.fragPadTo(plain)})
+		dst = append(dst, Chunk{Off: off, Len: n, Frag: true, PadTo: p.fragPadTo(plain)})
 	}
-	if len(chunks) == 0 { // app == 0: an empty datagram must still dodge the window
-		chunks = append(chunks, Chunk{Off: 0, Len: 0, Frag: true, PadTo: p.fragPadTo(p.FragHdr)})
-	}
-	return chunks, nil
+	return dst, nil
 }
 
 // fragPadTo returns the PadTo for a FRAG chunk carrying `plain` payload bytes:

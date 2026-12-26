@@ -83,6 +83,10 @@ type serverStreams struct {
 	addrs []*net.UDPAddr
 }
 
+const maxServerStreamConns = 4096
+
+var streamCopyPool = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}
+
 // onStream hands a stream packet to its client's stream connection, starting
 // one for a token not seen before.
 func (s *Server) onStream(ctx context.Context, ss *serverSession, ev link.Event) {
@@ -107,6 +111,9 @@ func (s *Server) onStream(ctx context.Context, ss *serverSession, ev link.Event)
 			return
 		}
 		st = s.newServerStreams(ctx, k, ss, ev.Token)
+		if st == nil {
+			return
+		}
 	}
 	st.cur.Store(ss)
 	st.conn.ReceiveOn(ev.Path, ev.Data)
@@ -126,6 +133,9 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 	defer s.streamMu.Unlock()
 	st := s.streamConns[k]
 	if st == nil {
+		if len(s.streamConns) >= maxServerStreamConns {
+			return nil
+		}
 		if s.streamConns == nil {
 			s.streamConns = make(map[streamKey]*serverStreams)
 		}
@@ -239,6 +249,7 @@ func (s *Server) sendStreamBatch(st *serverStreams, path uint8, token uint32, pk
 	st.wires, st.addrs = st.wires[:0], st.addrs[:0]
 	room := batchRoom.Get().(*[64][2048]byte)
 	defer batchRoom.Put(room)
+
 	var firstErr error
 	now := time.Now()
 	for i, p := range pkts {
@@ -420,27 +431,91 @@ func (s *Server) dialTarget(network string) func(context.Context, string) (net.C
 		return func(ctx context.Context, addr string) (net.Conn, error) { return dial(ctx, network, addr) }
 	}
 	d := net.Dialer{Timeout: streamDialTimeout, Control: func(n, address string, c syscall.RawConn) error {
-		if err := refuseLocalTarget(n, address, c); err != nil {
+		if err := refuseLocalTarget(n, address, c, s.cfg.AllowPrivateTargets); err != nil {
 			return err
 		}
-		if ap, err := netip.ParseAddrPort(address); err == nil && s.hub != nil && !s.cfg.ClientToClient && s.hub.holds(ap.Addr().Unmap()) {
-			return fmt.Errorf("refusing a stream to %v, a client's address: -client-to-client lets it through", ap.Addr())
+		if ap, err := netip.ParseAddrPort(address); err == nil {
+			a := ap.Addr().Unmap()
+			if s.hub != nil && !s.cfg.ClientToClient {
+				if s.hub.holds(a) || s.hub.isOwn(a) {
+					return fmt.Errorf("refusing a stream to %v, a client's address: -client-to-client lets it through", a)
+				}
+			}
+			if s.keys != nil && !s.cfg.ClientToClient && containsAddr(*s.keys.reserved.Load(), a) {
+				return fmt.Errorf("refusing a stream to %v, a peer's reserved address: -client-to-client lets it through", a)
+			}
 		}
 		return nil
 	}}
 	return func(ctx context.Context, addr string) (net.Conn, error) { return d.DialContext(ctx, network, addr) }
 }
 
-func refuseLocalTarget(_, address string, _ syscall.RawConn) error {
+var (
+	cgnatPrefix  = netip.MustParsePrefix("100.64.0.0/10")
+	ipv4Bcast    = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+	hostIPsMu    sync.Mutex
+	hostIPsAt    time.Time
+	hostIPsCache map[netip.Addr]struct{}
+)
+
+func isHostInterfaceIP(a netip.Addr) bool {
+	now := time.Now()
+	hostIPsMu.Lock()
+	if hostIPsCache == nil || now.Sub(hostIPsAt) > 30*time.Second {
+		m := make(map[netip.Addr]struct{})
+		if addrs, err := net.InterfaceAddrs(); err == nil {
+			for _, ifa := range addrs {
+				switch v := ifa.(type) {
+				case *net.IPNet:
+					if ip, ok := netip.AddrFromSlice(v.IP); ok {
+						m[ip.Unmap()] = struct{}{}
+					}
+				case *net.IPAddr:
+					if ip, ok := netip.AddrFromSlice(v.IP); ok {
+						m[ip.Unmap()] = struct{}{}
+					}
+				}
+			}
+		}
+		hostIPsCache = m
+		hostIPsAt = now
+	}
+	_, ok := hostIPsCache[a]
+	hostIPsMu.Unlock()
+	return ok
+}
+
+func refuseLocalTarget(_, address string, _ syscall.RawConn, allowPrivate bool) error {
 	ap, err := netip.ParseAddrPort(address)
 	if err != nil {
 		return err
 	}
 	a := ap.Addr().Unmap()
-	if a.IsLoopback() || a.IsUnspecified() || a.IsLinkLocalUnicast() || a.IsMulticast() {
+	if a.IsLoopback() || a.IsUnspecified() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsMulticast() || a == ipv4Bcast {
 		return fmt.Errorf("refusing a stream to %v", a)
 	}
+	if !allowPrivate {
+		if a.IsPrivate() || cgnatPrefix.Contains(a) || isHostInterfaceIP(a) {
+			return fmt.Errorf("refusing a stream to private/host address %v", a)
+		}
+	}
 	return nil
+}
+
+// migrateStreams switches any stream connection currently riding on old onto ss
+// immediately when inPlaceOf authenticates a session migration, avoiding
+// an extra RTT waiting for the client's next Ping packet.
+func (s *Server) migrateStreams(old, ss *serverSession) {
+	if !s.cfg.Streams {
+		return
+	}
+	s.streamMu.Lock()
+	for _, cs := range s.streamConns {
+		if cs.cur.CompareAndSwap(old, ss) {
+			cs.conn.Wake()
+		}
+	}
+	s.streamMu.Unlock()
 }
 
 // closeStreams ends every stream connection (the server stopping), and returns once
@@ -470,6 +545,11 @@ type clientStreams struct {
 	server string
 	path   streamPaths
 	room   []byte // sendStream's
+
+	// Used by the connection's goroutine alone, for SendBatch.
+	batch clientBatchWriter
+	wires [][]byte
+	conns []*net.UDPConn
 }
 
 // streamPaths is the paths a stream connection's packets may go on, each with its

@@ -65,6 +65,7 @@ func (c Config) lookSegments() bool { return c.Look != "" && c.Transport == "fak
 // wire, so that a datagram must be unwrapped before it can be read.
 func (c Config) shaped() bool { return c.Obfs || c.lookQUIC() || c.lookSegments() }
 
+
 // The client sends its flight again when it has had no answer for lookResend,
 // and then after twice as long each time, as the browser it takes after does
 // (which sent again 300, 600, 1200 and 2400 ms after its first flight).

@@ -57,16 +57,55 @@ const maxUnreachable6 = 1280
 // answered with Reset6.) It returns nil when no error may be
 // sent for pkt (RFC 4443 section 2.4(e)): it is not a well-formed IPv6 packet, it
 // is itself an ICMPv6 error, or it was not sent between unicast addresses.
+// ipv6Upper skips standard IPv6 extension headers (Hop-by-Hop, Routing,
+// Fragment, Destination Options) to locate the upper-layer protocol and offset.
+func ipv6Upper(pkt []byte) (proto byte, off int, ok bool) {
+	const hdr = 40
+	if len(pkt) < hdr || pkt[0]>>4 != 6 || hdr+int(be16(pkt[4:6])) != len(pkt) {
+		return 0, 0, false
+	}
+	proto = pkt[6]
+	off = hdr
+	for hops := 0; hops < 8; hops++ {
+		switch proto {
+		case 0, 43, 60: // Hop-by-Hop, Routing, Destination Options
+			if off+2 > len(pkt) {
+				return 0, 0, false
+			}
+			extLen := (int(pkt[off+1]) + 1) * 8
+			if off+extLen > len(pkt) {
+				return 0, 0, false
+			}
+			proto = pkt[off]
+			off += extLen
+		case 44: // Fragment header (8 bytes); only offset 0 carries upper-layer header
+			if off+8 > len(pkt) {
+				return 0, 0, false
+			}
+			fragOff := be16(pkt[off+2:off+4]) >> 3
+			proto = pkt[off]
+			off += 8
+			if fragOff != 0 {
+				return proto, off, false
+			}
+		default:
+			return proto, off, true
+		}
+	}
+	return 0, 0, false
+}
+
 func Unreachable6(pkt []byte) []byte {
 	const hdr, icmpHdr = 40, 8
-	if len(pkt) < hdr || pkt[0]>>4 != 6 || hdr+int(be16(pkt[4:6])) != len(pkt) {
+	proto, upperOff, ok := ipv6Upper(pkt)
+	if !ok {
 		return nil
 	}
 	src, dst := pkt[8:24], pkt[24:40]
 	if dst[0] == 0xff || src[0] == 0xff || allZero(src) {
 		return nil // multicast either way, or the unspecified source
 	}
-	if pkt[6] == 58 && len(pkt) > hdr && pkt[hdr] < 128 {
+	if proto == 58 && len(pkt) > upperOff && pkt[upperOff] < 128 {
 		return nil // an ICMPv6 error: never answer one with another
 	}
 	quote := pkt
@@ -80,7 +119,7 @@ func Unreachable6(pkt []byte) []byte {
 	copy(out[8:24], dst)    // from the address the packet was going to
 	copy(out[24:40], src)   // back to its sender
 	out[hdr] = 1            // type: destination unreachable; code 0: no route
-	if pkt[6] == 17 {
+	if proto == 17 {
 		out[hdr+1] = 4 // port unreachable
 	}
 	copy(out[hdr+icmpHdr:], quote)
@@ -112,14 +151,15 @@ func allZero(b []byte) bool {
 // packet between unicast addresses, or is itself a reset.
 func Reset6(pkt []byte) []byte {
 	const hdr, tcpHdr = 40, 20
-	if len(pkt) < hdr+tcpHdr || pkt[0]>>4 != 6 || hdr+int(be16(pkt[4:6])) != len(pkt) || pkt[6] != 6 {
+	proto, upperOff, ok := ipv6Upper(pkt)
+	if !ok || proto != 6 || len(pkt) < upperOff+tcpHdr {
 		return nil
 	}
 	src, dst := pkt[8:24], pkt[24:40]
 	if dst[0] == 0xff || src[0] == 0xff || allZero(src) {
 		return nil
 	}
-	seg := pkt[hdr:]
+	seg := pkt[upperOff:]
 	off := int(seg[12]>>4) * 4
 	const fin, syn, rst, ack = 0x01, 0x02, 0x04, 0x10
 	flags := seg[13]

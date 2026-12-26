@@ -109,7 +109,13 @@ func SinkIPv6(tunName string) (func(), error) {
 	if err := IPRun(linuxIPv6SinkArgs(tunName, true)...); err != nil {
 		return nil, err
 	}
-	return func() { _ = IPRun(linuxIPv6SinkArgs(tunName, false)...) }, nil
+	ulaAdded := IPRun(linuxIPv6SinkPrefixArgs(ULAIPv6, tunName, true)...) == nil
+	return func() {
+		if ulaAdded {
+			_ = IPRun(linuxIPv6SinkPrefixArgs(ULAIPv6, tunName, false)...)
+		}
+		_ = IPRun(linuxIPv6SinkArgs(tunName, false)...)
+	}, nil
 }
 
 // SetupDNS makes servers the system's resolvers, reached through tunName, by way

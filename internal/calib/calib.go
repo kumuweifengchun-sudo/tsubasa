@@ -149,6 +149,8 @@ type Calibrator struct {
 	mu      sync.Mutex
 	gen     uint32
 	pending map[uint32]map[int]int // gen -> (probe size -> arrivals)
+	want    map[uint32]map[int]int // gen -> (probe size -> requested count)
+	wake    chan struct{}          // signaled when all requested probes for the active gen arrive
 
 	canary int // a size known to pass, asked for beside every question (0: none yet)
 
@@ -182,6 +184,8 @@ func New(s Settings, sendReq func(uint32, []frame.ProbeSpec) error, onResult fun
 		onResult: onResult,
 		look:     make(chan struct{}, 1),
 		pending:  make(map[uint32]map[int]int),
+		want:     make(map[uint32]map[int]int),
+		wake:     make(chan struct{}, 1),
 	}
 }
 
@@ -205,8 +209,23 @@ func (c *Calibrator) OnProbe(gen uint32, size int) {
 	c.mu.Lock()
 	if m := c.pending[gen]; m != nil {
 		m[size]++
+		if w := c.want[gen]; w != nil && allMet(m, w) {
+			select {
+			case c.wake <- struct{}{}:
+			default:
+			}
+		}
 	}
 	c.mu.Unlock()
+}
+
+func allMet(got, want map[int]int) bool {
+	for sz, n := range want {
+		if got[sz] < n {
+			return false
+		}
+	}
+	return true
 }
 
 // Run calibrates when it is told to (Look) until ctx is done; and unasked every Interval
@@ -554,29 +573,45 @@ func (c *Calibrator) ask(ctx context.Context, size, count int) (map[int]int, boo
 	return c.request(ctx, specs)
 }
 
-// request sends specs as one PROBEREQ and tallies what arrives.
+// request sends specs as one PROBEREQ and tallies what arrives. Returns early
+// as soon as every requested probe has arrived instead of waiting out the full
+// RoundTimeout.
 func (c *Calibrator) request(ctx context.Context, specs []frame.ProbeSpec) (map[int]int, bool) {
 	c.shuffle(len(specs), func(i, j int) { specs[i], specs[j] = specs[j], specs[i] })
+	want := make(map[int]int, len(specs))
+	for _, sp := range specs {
+		want[int(sp.Size)] += int(sp.Count)
+	}
 	c.mu.Lock()
 	c.gen++
 	gen := c.gen
-	c.pending[gen] = make(map[int]int)
+	c.pending[gen] = make(map[int]int, len(specs))
+	c.want[gen] = want
+	select {
+	case <-c.wake:
+	default:
+	}
 	c.mu.Unlock()
 
 	if err := c.sendReq(gen, specs); err != nil {
 		c.logf("probe req: %v", err)
 	}
+	timer := time.NewTimer(c.s.RoundTimeout)
+	defer timer.Stop()
 	select {
 	case <-ctx.Done():
 		c.mu.Lock()
 		delete(c.pending, gen)
+		delete(c.want, gen)
 		c.mu.Unlock()
 		return nil, false
-	case <-time.After(c.s.RoundTimeout):
+	case <-c.wake:
+	case <-timer.C:
 	}
 	c.mu.Lock()
 	counts := c.pending[gen]
 	delete(c.pending, gen)
+	delete(c.want, gen)
 	c.mu.Unlock()
 	return counts, true
 }

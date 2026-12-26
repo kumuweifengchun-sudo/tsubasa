@@ -10,6 +10,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/subtle"
+	"encoding/binary"
 	"errors"
 	"unsafe"
 )
@@ -76,7 +77,9 @@ func (g *gcm) Open(dst, nonce, ciphertext, data []byte) ([]byte, error) {
 	got := [tagSize]byte(ciphertext[n:])
 	var want [tagSize]byte
 	g.run(false, out, ciphertext[:n], nonce, data, &want)
-	if subtle.ConstantTimeCompare(want[:], got[:]) != 1 {
+	ok := subtle.ConstantTimeCompare(want[:], got[:]) == 1
+	clear(want[:])
+	if !ok {
 		clear(out)
 		return nil, errOpen
 	}
@@ -106,6 +109,7 @@ func (g *gcm) run(seal bool, dst, src, nonce, data []byte, tag *[tagSize]byte) {
 		open256(g.t, to, from, whole, iv, &aad, len(data), tag, &last, n-whole)
 	}
 	copy(dst[whole:n], last[:])
+	clear(last[:])
 }
 
 // extend is dst with n bytes more, in place where it has room, and those.
@@ -178,9 +182,7 @@ func (c *CTR) XOR(dst, src []byte, nonce *[nonceSize]byte) {
 	}
 	dst = dst[:n]
 	if c.t == nil || n > most {
-		var iv [aes.BlockSize]byte
-		copy(iv[:], nonce[:])
-		cipher.NewCTR(c.block, iv[:]).XORKeyStream(dst, src)
+		xorFallback(c.block, dst, src, nonce)
 		return
 	}
 	overlap(dst, src)
@@ -197,4 +199,32 @@ func (c *CTR) XOR(dst, src []byte, nonce *[nonceSize]byte) {
 	copy(last[:], src[whole:])
 	xor256(c.t, &dst[0], &src[0], whole, nonce, &last)
 	copy(dst[whole:], last[:])
+	clear(last[:])
+}
+
+// xorFallback runs AES-CTR using stack buffers so non-VAES CPUs (e.g. ARM64)
+// pay zero heap allocations per packet (and short peeks like PeekSID execute
+// only a single 16-byte block encryption).
+func xorFallback(block cipher.Block, dst, src []byte, nonce *[nonceSize]byte) {
+	var iv, ks [aes.BlockSize]byte
+	copy(iv[:nonceSize], nonce[:])
+	var ctr uint32
+	for off := 0; off < len(src); off += aes.BlockSize {
+		binary.BigEndian.PutUint32(iv[nonceSize:], ctr)
+		ctr++
+		block.Encrypt(ks[:], iv[:])
+		rem := len(src) - off
+		if rem >= aes.BlockSize {
+			s := src[off : off+aes.BlockSize]
+			d := dst[off : off+aes.BlockSize]
+			for i := 0; i < aes.BlockSize; i++ {
+				d[i] = s[i] ^ ks[i]
+			}
+		} else {
+			for i := 0; i < rem; i++ {
+				dst[off+i] = src[off+i] ^ ks[i]
+			}
+		}
+	}
+	clear(ks[:])
 }
