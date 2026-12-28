@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -16,35 +17,23 @@ import (
 	"strings"
 	"time"
 
+	"github.com/AFK-in-RL/tsubasa/local"
 	"github.com/AFK-in-RL/tsubasa/mesh"
 	"github.com/AFK-in-RL/tsubasa/relay"
 )
 
-// controlListen opens what -control names: a loopback address and port, or
-// unix:PATH, whose file mode says who may use it. Nothing else: the interface
-// changes whom the server serves.
-func controlListen(addr string) (net.Listener, error) {
-	if err := controlAt(addr); err != nil {
-		return nil, err
+// controlListen opens addr (local.Listen). A socket file that this process may not give to who may
+// write the configuration, as under a unit of before, is for the user it runs as and for root.
+func controlListen(addr, config string) (ln net.Listener, where string, err error) {
+	if ln, where, err = local.Listen(addr, config); errors.Is(err, fs.ErrPermission) && config != "" {
+		log.Printf("tsubasa-tun: %v: it is not for who may write %s then, but for root and the user the server runs as", err, config)
+		ln, where, err = local.Listen(addr, "")
 	}
-	path, ok := strings.CutPrefix(addr, "unix:")
-	if !ok {
-		return net.Listen("tcp", addr)
-	}
-	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSocket != 0 {
-		_ = os.Remove(path) // left by a server that did not get to remove it
-	}
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		_ = ln.Close()
-		return nil, fmt.Errorf("-control %q: chmod 0600: %w", addr, err)
-	}
-	return ln, nil
+	return ln, where, err
 }
 
+// controlAt says what is wrong with an address for -control: it is a loopback one, or a
+// socket file.
 func controlAt(addr string) error {
 	if strings.HasPrefix(addr, "unix:") {
 		return nil
@@ -131,46 +120,30 @@ func (c control) handler() http.Handler {
 			writeJSON(w, http.StatusOK, out)
 		})
 	}
-	return controlGuard(mux, os.Getenv("TSUBASA_CONTROL_TOKEN"))
+	return mux
 }
 
-// controlGuard blocks browser CSRF / DNS rebinding against loopback HTTP
-// listeners and enforces bearer authentication when TSUBASA_CONTROL_TOKEN is set.
-func controlGuard(next http.Handler, token string) http.Handler {
+// controlToken enforces bearer authentication when TSUBASA_CONTROL_TOKEN is set.
+func controlToken(next http.Handler, token string) http.Handler {
+	if token == "" {
+		return next
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Origin") != "" {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "cross-origin requests are refused"})
+		got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
-		}
-		if r.Host != "" && r.Host != "localhost" && !strings.HasPrefix(r.Host, "localhost:") {
-			host := r.Host
-			if h, _, err := net.SplitHostPort(host); err == nil {
-				host = h
-			}
-			host = strings.Trim(host, "[]")
-			if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
-				writeJSON(w, http.StatusForbidden, map[string]any{"error": "invalid Host header"})
-				return
-			}
-		}
-		if token != "" {
-			got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
-				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
-				return
-			}
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-// serve answers on ln until ctx ends.
+// serve answers on ln until ctx ends: at an address and port, where anybody on this machine
+// asks, what tells of the clients, and to read again what the -peers file has.
 func (c control) serve(ctx context.Context, ln net.Listener) {
 	srv := &http.Server{
-		Handler:           c.handler(),
+		Handler:           controlToken(local.Guard(c.handler(), "GET /v1/users", "GET /v1/flows", "POST /v1/reload"), os.Getenv("TSUBASA_CONTROL_TOKEN")),
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       30 * time.Second,
 	}
 	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })

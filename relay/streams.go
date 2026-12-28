@@ -269,7 +269,7 @@ func (c *Client) sendDatagrams(token uint32, stream uint64, ps [][]byte) bool {
 		return false
 	}
 	for _, p := range ps {
-		wires, ok := c.cfg.datagramOf(l, token, stream, p)
+		wires, ok := c.cfg().datagramOf(l, token, stream, p)
 		if !ok {
 			return false
 		}
@@ -1158,13 +1158,13 @@ func (c *Client) streamConn() *clientStreams {
 		IdleTimeout:  streamsWait(c.currentLink()),
 		Keepalive:    c.streamBeat,
 		Heard:        c.heardAt,
-		TailRepair:   !c.cfg.NoTailRepair,
-		StreamWindow: c.cfg.StreamWindow,
-		ConnWindow:   c.cfg.ConnWindow,
-		SendBuffer:   c.cfg.StreamSendBuffer,
+		TailRepair:   !c.cfg().NoTailRepair,
+		StreamWindow: c.cfg().StreamWindow,
+		ConnWindow:   c.cfg().ConnWindow,
+		SendBuffer:   c.cfg().StreamSendBuffer,
 		Learned:      c.learned[server],
 		Carried:      &c.onStreams,
-		Logf:         c.cfg.logf,
+		Logf:         c.cfg().logf,
 	})
 	cs.path.conn.Store(cs.conn)
 	c.streams = cs
@@ -1178,7 +1178,7 @@ func (c *Client) streamConn() *clientStreams {
 		}
 		c.learned = map[string]rstream.Learned{server: cs.conn.Learned()}
 	}()
-	traceStream(c.cfg.logf, "to the exit", cs.conn)
+	traceStream(c.cfg().logf, "to the exit", cs.conn)
 	return cs
 }
 
