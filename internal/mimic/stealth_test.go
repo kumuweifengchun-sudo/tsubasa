@@ -25,12 +25,12 @@ func TestClientHelloStealthInvariants(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		stream, _, _, smallest, largest, err := openInitialRange(flight, nil, func(s InitialSecrets) InitialKeys { return s.Client })
+		stream, _, _, numbers, err := openInitial(flight, nil, func(s InitialSecrets) InitialKeys { return s.Client })
 		if err != nil {
 			t.Fatal(err)
 		}
-		if smallest != 1 || largest < 1 {
-			t.Fatalf("unexpected PN range [%d, %d]", smallest, largest)
+		if len(numbers) == 0 || numbers[0] != 1 {
+			t.Fatalf("unexpected PN list %v", numbers)
 		}
 		ch, _, err := ParseClientHello(stream)
 		if err != nil {

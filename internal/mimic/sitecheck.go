@@ -43,6 +43,10 @@ func ProbeSiteTLS(conn net.Conn, tmpl *Template, serverName string, wait time.Du
 	if err != nil {
 		return st, err
 	}
+	alone, enc, err := shares(init.X25519, false)
+	if err != nil {
+		return st, err
+	}
 	var random [32]byte
 	sessionID, cfg := make([]byte, 32), make([]byte, 1)
 	payload := make([]byte, echNonceLen+len(init.Sealed)) // a browser's placeholder: random bytes
@@ -51,20 +55,12 @@ func ProbeSiteTLS(conn net.Conn, tmpl *Template, serverName string, wait time.Du
 			return st, err
 		}
 	}
-	enc, err := randomX25519Pub()
-	if err != nil {
-		return st, err
-	}
-	x25519Pub, err := randomX25519Pub()
-	if err != nil {
-		return st, err
-	}
 	hello, err := tmpl.Build(Fill{
 		Random:     random,
 		SessionID:  sessionID,
 		ServerName: serverName,
 		HybridKey:  append(append([]byte(nil), init.KEMKey...), init.X25519...),
-		X25519Key:  x25519Pub,
+		X25519Key:  alone,
 		ECHPayload: echBody(cfg[0], enc, payload),
 	})
 	if err != nil {
@@ -115,6 +111,7 @@ type SitePacket struct {
 	// Of an Initial packet, which anyone can open:
 	Ack    bool     // it acknowledges
 	Crypto [][2]int // the offset and length of each piece of the ServerHello it carries
+	Wide   bool     // and gives a length in two bytes where one would do
 }
 
 // SiteDatagram is one datagram a site sent, and how long after the client's
@@ -200,6 +197,7 @@ func sitePackets(d []byte, keys InitialKeys, hello *CryptoStream) (packets []Sit
 							p.Ack = true
 						case FrameCrypto:
 							p.Crypto = append(p.Crypto, [2]int{int(f.Offset), len(f.Data)})
+							p.Wide = p.Wide || f.Len > run{int(f.Offset), int(f.Offset) + len(f.Data)}.size()
 							hello.Add(f.Offset, f.Data)
 						}
 					}

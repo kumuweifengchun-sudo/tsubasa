@@ -46,8 +46,8 @@ func TestTrailingByteDoesNotBypassInnerIPsOrAdmit(t *testing.T) {
 	// Verify tunHub protects server's own TUN IP from client takeover (S1).
 	h := newTunHub(nil)
 	own := netip.MustParseAddr("10.9.0.1")
-	h.setOwnIPs([]netip.Addr{own})
-	h.register(own, "attacker", func([]byte) {})
+	h.own = []netip.Prefix{netip.PrefixFrom(own, own.BitLen())}
+	h.register(own, "attacker", func([]byte, *outgoing) {})
 	if h.holds(own) {
 		t.Fatal("S1 regression: client was allowed to claim server's own TUN IP")
 	}

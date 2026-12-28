@@ -26,11 +26,12 @@ type tunDevice interface {
 // here too (the kernel routes/NATs them out), and the session registers its
 // inner IP the first time it sends, so replies find their way home.
 type tunHub struct {
-	dev    tunDevice
-	mu     sync.RWMutex
-	byIP   map[netip.Addr]hubRoute // inner client IP -> owning session + its deliver fn
-	ownIPs map[netip.Addr]struct{} // server's own TUN IPs that clients may never claim
-	kept   eventLog                // packets of one client for another that were dropped
+	dev  tunDevice
+	own  []netip.Prefix // this server's addresses in the tunnel
+	mu   sync.RWMutex
+	byIP map[netip.Addr]hubRoute // inner client IP -> owning session + its deliver fn
+	kept eventLog                // packets of one client for another that were dropped
+	node *Mesh                   // this server's, which takes what is for another node; nil: it is none
 }
 
 // hubRoute is a reply route plus the opaque token of the session that owns it, so
@@ -38,44 +39,32 @@ type tunHub struct {
 // same inner IP re-homing onto a fresh session on a transport switch).
 type hubRoute struct {
 	owner   any
-	deliver func([]byte)
+	deliver deliver
 	since   time.Time // when owner came by it
 }
 
+// deliver sends a packet to a client: with what else out has for clients, or if that is nil at
+// once. The packet is the caller's again.
+type deliver func(pkt []byte, out *outgoing)
+
 func newTunHub(dev tunDevice) *tunHub {
-	return &tunHub{dev: dev, byIP: make(map[netip.Addr]hubRoute), ownIPs: make(map[netip.Addr]struct{})}
+	return &tunHub{dev: dev, byIP: make(map[netip.Addr]hubRoute)}
 }
 
-func (h *tunHub) setOwnIPs(ips []netip.Addr) {
-	h.mu.Lock()
-	for _, ip := range ips {
-		ip = ip.Unmap()
-		if ip.IsValid() {
-			h.ownIPs[ip] = struct{}{}
-		}
+// register has what is for ip go to owner. What is for the server itself stays here, whoever
+// says that he has the address.
+func (h *tunHub) register(ip netip.Addr, owner any, deliver deliver) (own bool) {
+	if containsAddr(h.own, ip) {
+		return true
 	}
-	h.mu.Unlock()
-}
-
-func (h *tunHub) isOwn(ip netip.Addr) bool {
-	ip = ip.Unmap()
-	h.mu.RLock()
-	_, ok := h.ownIPs[ip]
-	h.mu.RUnlock()
-	return ok
-}
-
-func (h *tunHub) register(ip netip.Addr, owner any, deliver func([]byte)) {
-	ip = ip.Unmap()
 	h.mu.Lock()
-	if _, own := h.ownIPs[ip]; !own {
-		r := hubRoute{owner: owner, deliver: deliver, since: time.Now()}
-		if had := h.byIP[ip]; had.owner == owner {
-			r.since = had.since
-		}
-		h.byIP[ip] = r
+	r := hubRoute{owner: owner, deliver: deliver, since: time.Now()}
+	if had := h.byIP[ip]; had.owner == owner {
+		r.since = had.since
 	}
+	h.byIP[ip] = r
 	h.mu.Unlock()
+	return false
 }
 
 // unregister removes ip's route only if owner still owns it. A stale session being
@@ -106,7 +95,7 @@ type holder interface {
 // address: silence says nothing of a session that owed no answer. It says
 // whether that one has had it for so long that owner's client did not leave
 // the address to it: there are two.
-func (h *tunHub) reclaim(ip netip.Addr, owner any, deliver func([]byte)) (two bool) {
+func (h *tunHub) reclaim(ip netip.Addr, owner any, deliver deliver) (two bool) {
 	h.mu.RLock()
 	has := h.byIP[ip]
 	h.mu.RUnlock()
@@ -125,20 +114,23 @@ func (h *tunHub) reclaim(ip netip.Addr, owner any, deliver func([]byte)) (two bo
 // client holds never reaches the device: with reach it is handed to that
 // client, and without it is dropped. Everything else goes to the device.
 func (h *tunHub) fromClient(owner any, pkt []byte, reach bool, logf func(string, ...any)) error {
-	_, dst, ok := innerIPs(pkt)
-	if !ok {
-		return nil // drop malformed or trailing-byte packets before they reach the TUN
-	}
-	h.mu.RLock()
-	r := h.byIP[dst]
-	h.mu.RUnlock()
-	if r.deliver != nil && r.owner != owner {
-		if reach {
-			r.deliver(append([]byte(nil), pkt...))
-		} else if n, due := h.kept.count(time.Now()); due {
-			logf("dropped %d packet(s) of one client for another, the latest for %v: -client-to-client lets them through", n, dst)
+	if _, dst, ok := innerIPs(pkt); ok {
+		h.mu.RLock()
+		r := h.byIP[dst]
+		h.mu.RUnlock()
+		if r.deliver != nil && r.owner != owner {
+			if reach {
+				r.deliver(pkt, nil)
+			} else if n, due := h.kept.count(time.Now()); due {
+				logf("dropped %d packet(s) of one client for another, the latest for %v: -client-to-client lets them through", n, dst)
+			}
+			return nil
 		}
-		return nil
+	}
+	if h.node != nil {
+		if w := h.node.clients.Load(); w != nil && w.takes(pkt) {
+			return nil
+		}
 	}
 	return h.writeToDevice(pkt)
 }
@@ -160,6 +152,8 @@ func (h *tunHub) writeToDevice(pkt []byte) error {
 func (h *tunHub) run(ctx context.Context) error {
 	defer untilDone(ctx, h.dev)()
 	buf := make([]byte, maxDatagram)
+	var out outgoing
+	at, _ := h.dev.(interface{ More([]byte) (int, bool) })
 	for ctx.Err() == nil {
 		n, err := h.dev.Read(buf)
 		if err != nil {
@@ -171,17 +165,26 @@ func (h *tunHub) run(ctx context.Context) error {
 			}
 			return fmt.Errorf("relay: TUN hub read: %w", err)
 		}
-		_, dst, ok := innerIPs(buf[:n])
-		if !ok {
-			continue
+		for taken := 1; ; taken++ {
+			if _, dst, ok := innerIPs(buf[:n]); ok {
+				h.mu.RLock()
+				r := h.byIP[dst]
+				h.mu.RUnlock()
+				if r.deliver != nil {
+					r.deliver(buf[:n], &out)
+				} else if h.node != nil { // it is no client's: another node's, or nobody's
+					h.node.FromHere(buf[:n])
+				}
+			}
+			if at == nil || taken == togetherMost { // it may never be empty, and one server's packets wait for another's
+				break
+			}
+			var more bool
+			if n, more = at.More(buf); !more {
+				break
+			}
 		}
-		h.mu.RLock()
-		r := h.byIP[dst]
-		h.mu.RUnlock()
-		if r.deliver == nil {
-			continue // no client owns this destination; drop
-		}
-		r.deliver(append([]byte(nil), buf[:n]...))
+		out.send()
 	}
 	return nil
 }
@@ -211,12 +214,8 @@ func innerIPs(pkt []byte) (src, dst netip.Addr, ok bool) {
 		if ihl < 20 || ihl > len(pkt) || total < ihl || total != len(pkt) {
 			return netip.Addr{}, netip.Addr{}, false
 		}
-		src = netip.AddrFrom4([4]byte{pkt[12], pkt[13], pkt[14], pkt[15]})
-		dst = netip.AddrFrom4([4]byte{pkt[16], pkt[17], pkt[18], pkt[19]})
-		if src.IsMulticast() || src == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
-			return netip.Addr{}, netip.Addr{}, false
-		}
-		return src, dst, true
+		return netip.AddrFrom4([4]byte{pkt[12], pkt[13], pkt[14], pkt[15]}),
+			netip.AddrFrom4([4]byte{pkt[16], pkt[17], pkt[18], pkt[19]}), true
 	case 6:
 		if len(pkt) < 40 {
 			return netip.Addr{}, netip.Addr{}, false
@@ -228,11 +227,7 @@ func innerIPs(pkt []byte) (src, dst netip.Addr, ok bool) {
 		var s, d [16]byte
 		copy(s[:], pkt[8:24])
 		copy(d[:], pkt[24:40])
-		src, dst = netip.AddrFrom16(s), netip.AddrFrom16(d)
-		if src.Is4In6() || dst.Is4In6() || src.IsMulticast() {
-			return netip.Addr{}, netip.Addr{}, false
-		}
-		return src, dst, true
+		return netip.AddrFrom16(s), netip.AddrFrom16(d), true
 	}
 	return netip.Addr{}, netip.Addr{}, false
 }
@@ -264,9 +259,14 @@ func (s *Server) registerHub(ss *serverSession, clientPkt []byte) {
 // route has the hub send what is for inner address ip to ss, if ss does not
 // hold the address yet.
 func (s *Server) route(ss *serverSession, ip netip.Addr) {
-	if ss.addInner(ip) {
-		s.hub.register(ip, ss, s.deliverTo(ss))
+	if ss.addInner(ip) && s.hub.register(ip, ss, s.deliverTo(ss)) {
+		s.hasMine(ip)
 	}
+}
+
+// hasMine warns that a client goes by this server's own address.
+func (s *Server) hasMine(ip netip.Addr) {
+	s.crowded("a client has the address %v in the tunnel, which is this server's own. It has its pages, and no answers to DNS or any other UDP: give it a tun-addr of its own", ip)
 }
 
 // holds takes a client's word for the inner addresses of one family it
@@ -285,8 +285,8 @@ func (s *Server) holds(ss *serverSession, said []netip.Prefix, six bool) {
 	}
 	deliver := s.deliverTo(ss)
 	for _, a := range word {
-		if hasAddr(held, a) {
-			s.hub.register(a, ss, deliver)
+		if hasAddr(held, a) && s.hub.register(a, ss, deliver) {
+			s.hasMine(a)
 		}
 	}
 }
@@ -324,32 +324,33 @@ func retake(said, held, word []netip.Addr, six bool) (nowSaid, nowHeld, gone []n
 // from whoever sends there, and says nothing of whether the client is. And
 // nothing is paced (-cc): the one loop that reads the device for every
 // client would wait out one client's pace while the others' packets stood.
-func (s *Server) deliverTo(ss *serverSession) func([]byte) {
-	return func(reply []byte) {
-		peer, _ := ss.snapshot()
-		if peer == nil {
+func (s *Server) deliverTo(ss *serverSession) deliver {
+	return func(reply []byte, out *outgoing) {
+		if peer, _ := ss.snapshot(); peer == nil {
 			return
 		}
-		clampTCPMSS(reply, ss.link.MaxAppPayload())
 		wires, err := ss.link.Encode(reply)
 		if err != nil {
 			return
 		}
-		for _, w := range wires {
-			if _, err := s.writeTo(ss, w, peer); err != nil {
-				return
-			}
+		if out != nil {
+			out.of(s).add(ss, wires)
+			return
 		}
+		now := s.together()
+		now.add(ss, wires)
+		now.send()
 	}
 }
 
 // newMultiTunServerHub builds a multi-client UDP server bound to an existing hub
 // whose reader is driven externally (the dual UDP+TCP orchestrator).
 func newMultiTunServerHub(conn packetWire, hub *tunHub, cfg Config) *Server {
-	hub.setOwnIPs(cfg.OwnIPs)
+	hub.own = cfg.Inner
 	s := NewServer(conn, nil, cfg)
 	s.hub = hub
 	s.hubExternal = true
+	hub.node = cfg.Mesh
 	up := &hubUpstream{h: hub}
 	s.newUpstream = func(context.Context, uint32) (upConn, error) { return up, nil }
 	return s

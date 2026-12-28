@@ -12,37 +12,20 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// newRouteJournal is the journal for the routes of the tunnel adapter tun, kept
+// journalDir is where the journals of routes are, and when this system booted:
 // under %ProgramData%, with an explicit SYSTEM+Administrators-only DACL and
 // reparse-point check so a non-privileged local user cannot pre-plant a
 // junction or spoofed route journal.
-func newRouteJournal(tun string) *routeJournal {
-	dir := os.Getenv("ProgramData")
-	if dir == "" {
-		return nil
+func journalDir() (dir string, boot int64) {
+	base := os.Getenv("ProgramData")
+	if base == "" {
+		return "", 0
 	}
-	sub := filepath.Join(dir, "tsubasa")
+	sub := filepath.Join(base, "tsubasa")
 	if !ensureSecureWindowsDir(sub) {
-		return nil
+		return "", 0
 	}
-	path := filepath.Join(sub, "routes-"+journalName(tun)+".json")
-	if isWindowsReparsePoint(path) {
-		return nil
-	}
-	boot := time.Now().Add(-windows.DurationSinceBoot()).Unix()
-	return &routeJournal{Path: path, Boot: boot}
-}
-
-func isWindowsReparsePoint(path string) bool {
-	p, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return true
-	}
-	attrs, err := windows.GetFileAttributes(p)
-	if err != nil {
-		return false
-	}
-	return attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
+	return sub, time.Now().Add(-windows.DurationSinceBoot()).Unix()
 }
 
 func ensureSecureWindowsDir(dir string) bool {
@@ -71,4 +54,16 @@ func ensureSecureWindowsDir(dir string) bool {
 		nil, nil, dacl, nil,
 	)
 	return true
+}
+
+func isWindowsReparsePoint(path string) bool {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return true
+	}
+	attrs, err := windows.GetFileAttributes(p)
+	if err != nil {
+		return false
+	}
+	return attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
