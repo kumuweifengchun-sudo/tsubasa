@@ -32,9 +32,9 @@ func cryptoHeader(off, n int) int { return 1 + varintLen(uint64(off)) + varintLe
 // front draws how much of its beginning the first packet of a hello has.
 func front(rng *mrand.Rand) int { return 55 + rng.IntN(32) }
 
-// numberLen is how many bytes a client's Initial packet gives its number in: Chrome's second has two.
+// numberLen is how many bytes a client's Initial packet gives its number in: monotonically non-decreasing.
 func numberLen(number uint64) int {
-	if number == 2 {
+	if number >= 2 {
 		return 2
 	}
 	return 1

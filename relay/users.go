@@ -259,6 +259,9 @@ func (s *Server) closeRemoved() int {
 			gone = append(gone, ss)
 		}
 	}
+	if len(gone) > 0 {
+		s.publishSessionsLocked()
+	}
 	s.mu.Unlock()
 	for _, ss := range gone {
 		s.closeSession(ss)

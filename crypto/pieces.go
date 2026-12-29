@@ -188,7 +188,7 @@ func (r *Responder) takePiece(key int, psk, ephC, p []byte, init initSaid, versi
 		n := len(b.in.have)
 		b.out, b.sid, b.version = cutIn(ct, n), s.ID(), version
 		b.in.have, b.in.sums = make([][]byte, n), nil
-		say, more = n, nil
+		say, more = n+2, nil // send 2 extra repair pieces up front to avoid an extra RTT on single-packet loss
 	}
 	for range say {
 		one, err := r.respond(psk, ephC, b.ephS, init.now, b.sid, []byte{b.version}, b.out)

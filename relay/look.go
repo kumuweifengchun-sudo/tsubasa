@@ -16,6 +16,7 @@ import (
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/internal/mimic"
+	"github.com/AFK-in-RL/tsubasa/internal/publictarget"
 )
 
 // The QUIC look (Config.Look "quic").
@@ -54,7 +55,9 @@ type wireShaper interface {
 
 // lookQUIC reports whether datagrams of this configuration go under the QUIC
 // look: over UDP, which is every datagram wire but the one under TCP headers.
-func (c Config) lookQUIC() bool { return c.Look == "quic" && c.Transport != "faketcp" }
+func (c Config) lookQUIC() bool {
+	return c.Look == "quic" && c.Transport != "faketcp" && c.Transport != "tcp"
+}
 
 // lookSegments reports whether the wire is segments under TCP headers with a
 // look: the flow then opens as a browser's TLS handshake does, whichever look
@@ -64,7 +67,6 @@ func (c Config) lookSegments() bool { return c.Look != "" && c.Transport == "fak
 // shaped reports whether something stands between the session's packets and the
 // wire, so that a datagram must be unwrapped before it can be read.
 func (c Config) shaped() bool { return c.Obfs || c.lookQUIC() || c.lookSegments() }
-
 
 // The client sends its flight again when it has had no answer for lookResend,
 // and then after twice as long each time, as the browser it takes after does
@@ -203,6 +205,9 @@ func (s *Server) startLook(ctx context.Context) error {
 	if f := s.free; f != nil {
 		s.keys.look.Responder().Spare = func() []uint16 { return f.more(nil) }
 	}
+	if tw, ok := s.conn.(*tcpServerWire); ok {
+		tw.setFallback(s.cfg.LookTarget)
+	}
 	if s.cfg.LookTarget != "" {
 		ua, err := net.ResolveUDPAddr("udp", s.cfg.LookTarget)
 		if err != nil {
@@ -309,13 +314,15 @@ var siteAddr = func(ctx context.Context, name string) (netip.AddrPort, error) {
 	return netip.AddrPortFrom(a, 443), nil
 }
 
-// onTheInternet is the address of all to use for a site: one on the internet,
-// never one of the server's own network, which whoever named the site would
-// otherwise have shown to strangers. An IPv4 one where there is one.
+func isPublicTarget(a netip.Addr) bool {
+	return publictarget.Allowed(a)
+}
+
+// onTheInternet picks a public address (preferring IPv4), never a private, NAT64, or host-owned IP.
 func onTheInternet(all []netip.Addr) (best netip.Addr, ok bool) {
 	for _, a := range all {
 		a = a.Unmap()
-		if !a.IsGlobalUnicast() || a.IsPrivate() || sharedNet.Contains(a) {
+		if !isPublicTarget(a) {
 			continue
 		}
 		if !ok || a.Is4() && !best.Is4() {
@@ -324,10 +331,6 @@ func onTheInternet(all []netip.Addr) (best netip.Addr, ok bool) {
 	}
 	return best, ok
 }
-
-// sharedNet is the addresses providers share among customers, and some clouds
-// keep services of their own at (RFC 6598).
-var sharedNet = netip.MustParsePrefix("100.64.0.0/10")
 
 // unmapped is an address as a socket of either family gives it, in one form: an
 // IPv4 address is an IPv4 address, not one mapped into IPv6.
@@ -343,7 +346,7 @@ func (s *Server) lookLong(ctx context.Context, pkt []byte, addr *net.UDPAddr) {
 	from := unmapped(addr.AddrPort())
 	start := time.Now()
 	only := -1
-	if !s.keys.gate.open(start) {
+	if !s.keys.gate.openFrom(from.Addr(), start) {
 		was, _, known := s.hinted(addr.AddrPort())
 		if !known || was.as != looking {
 			s.lookStray(pkt, addr)
@@ -382,7 +385,7 @@ func (s *Server) lookLong(ctx context.Context, pkt []byte, addr *net.UDPAddr) {
 	case mimic.FlightRepeat:
 		_ = s.sendRaw(o.Out, addr)
 	case mimic.FlightNotOurs:
-		s.keys.gate.spent(time.Since(start), time.Now())
+		s.keys.gate.spentFrom(from.Addr(), time.Since(start), time.Now())
 		if n, due := s.keys.failed.count(time.Now()); due {
 			s.cfg.logf("%d flight(s) were not handshakes of this build, the latest from %v: %v", n, addr, o.Err)
 		}
@@ -597,7 +600,16 @@ func handshakeSegments(wc wireConn, cfg Config, path *crypto.PathJoin, within ti
 // lookSegment takes a segment that is no data packet of a session here: part
 // of a hello, perhaps, or something from a stranger.
 func (s *Server) lookSegment(ctx context.Context, pkt []byte, addr *net.UDPAddr, f *faketcpServerConn) {
+	from := unmapped(addr.AddrPort())
+	start := time.Now()
+	if !s.keys.gate.openFrom(from.Addr(), start) {
+		f.strange()
+		return
+	}
 	o := s.segLook.Offer(f.came(), pkt)
+	if o.Verdict == mimic.SegNotOurs {
+		s.keys.gate.spentFrom(from.Addr(), time.Since(start), time.Now())
+	}
 	switch o.Verdict {
 	case mimic.SegNotOurs:
 		if n, due := s.keys.failed.count(time.Now()); due {

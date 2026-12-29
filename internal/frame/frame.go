@@ -105,6 +105,11 @@ const (
 	// packets of path 0 come from. The end's that answered.
 	FieldFrom byte = 0x19
 
+	// FieldRekey: gen u32 (big-endian), signaling a symmetric HKDF key ratchet
+	// epoch transition. Sealed under the outgoing epoch so the peer adopts gen
+	// for subsequent packets.
+	FieldRekey byte = 0x1E
+
 	// The declarations are FieldDeclLo to FieldDeclHi.
 	FieldDeclLo, FieldDeclHi byte = FieldFEC, FieldFrom
 )

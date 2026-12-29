@@ -477,10 +477,20 @@ func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, own int, must, brie
 	c.quietDue, c.quietDone = time.Time{}, false // the sender is not silent
 }
 
-// stripeSize is how many packets a stripe is closed at: those of a round
-// trip at the rate the path carries, within stripeMin and stripeMax.
+// stripeSize is how many packets a stripe is closed at: narrowed on non-AVX512 kernels
+// or elevated loss to prevent long synchronous FEC stalls and recover sooner.
 func (c *Conn) stripeSize() int {
-	return min(max(c.pv.BDP/c.pv.MSS, stripeMin), stripeMax)
+	capMax := stripeMax
+	if fec.Kernel() != "gfni512" && capMax > 128 {
+		capMax = 128
+	}
+	if c.pv.OwnLoss > 0.05 && capMax > 96 {
+		capMax = 96
+	}
+	if c.pv.OwnLoss > 0.15 && capMax > stripeMin {
+		capMax = stripeMin
+	}
+	return min(max(c.pv.BDP/c.pv.MSS, stripeMin), capMax)
 }
 
 // stripeFull closes the open stripe when it has its count of packets, or
@@ -1113,7 +1123,90 @@ type recvSet struct {
 	next        int   // the index after the highest of them
 	path        uint8 // which they came by
 	whole       bool  // every packet of it is here: arrived or rebuilt
+	rebuilding  bool  // an async fec.Rebuild job is in flight for this set
+	rebuiltGot  int   // snapshot of got on last failed async rebuild
+	rebuiltReps int   // snapshot of len(repairs) on last failed async rebuild
 	repairs     []recvRepair
+}
+
+const asyncRebuildMin = 64
+
+type rebuildReq struct {
+	first   uint64
+	cut     int
+	e       int
+	missing int
+	halves  [][]byte
+	repairs []fec.Repair
+}
+
+type rebuildRes struct {
+	first   uint64
+	ok      bool
+	extra   uint64
+	rebuilt [][]byte
+}
+
+func (c *Conn) ensureRebuildWorker() {
+	c.rebuildOnce.Do(func() {
+		c.rebuildIn = make(chan rebuildReq, 16)
+		c.rebuildOut = make(chan rebuildRes, 16)
+		go func() {
+			for {
+				select {
+				case <-c.done:
+					return
+				case req := <-c.rebuildIn:
+					rebuilt := make([][]byte, 0, req.missing)
+					ok := fec.Rebuild(req.halves, req.repairs, req.e, func(i int, piece []byte) {
+						if i%req.cut == 0 {
+							rebuilt = append(rebuilt, make([]byte, 0, req.cut*len(piece)))
+						}
+						b := &rebuilt[len(rebuilt)-1]
+						*b = append(*b, piece...)
+					})
+					var extra uint64
+					if ok && len(req.repairs) > req.cut*req.missing {
+						extra = uint64(len(req.repairs) - req.cut*req.missing)
+					}
+					select {
+					case c.rebuildOut <- rebuildRes{first: req.first, ok: ok, extra: extra, rebuilt: rebuilt}:
+					case <-c.done:
+						return
+					}
+				}
+			}
+		}()
+	})
+}
+
+func (c *Conn) onRebuildDone(res rebuildRes, now time.Time) {
+	var set *recvSet
+	for _, s := range c.sets {
+		if s != nil && s.first == res.first {
+			set = s
+			break
+		}
+	}
+	if set == nil {
+		return
+	}
+	set.rebuilding = false
+	if set.whole {
+		return
+	}
+	if !res.ok {
+		// Only retry immediately if new source or repair packets arrived while rebuilding.
+		if set.got != set.rebuiltGot || len(set.repairs) != set.rebuiltReps {
+			c.setTry(set, now)
+		}
+		return
+	}
+	c.repairsOver += res.extra
+	c.setWhole(set)
+	for _, b := range res.rebuilt {
+		c.onRebuilt(b, now)
+	}
 }
 
 type recvRepair struct {
@@ -1269,8 +1362,8 @@ func (c *Conn) setsOnData(first uint64, now time.Time) {
 
 // setTry rebuilds a set's missing packets if its repairs suffice.
 func (c *Conn) setTry(set *recvSet, now time.Time) {
-	if set.k == 0 || set.whole {
-		return // no repair of it has come, or none is needed
+	if set.k == 0 || set.whole || set.rebuilding {
+		return // no repair of it has come, none is needed, or an async rebuild is in flight
 	}
 	cut := 2
 	if set.uncut {
@@ -1290,6 +1383,40 @@ func (c *Conn) setTry(set *recvSet, now time.Time) {
 	}
 	if len(set.repairs) < cut*missing {
 		return // wait for more
+	}
+	if cut*set.k >= asyncRebuildMin {
+		// Skip re-dispatching the exact same rank-deficient snapshot until new data arrives.
+		if set.rebuiltGot == set.got && set.rebuiltReps == len(set.repairs) {
+			return
+		}
+		c.ensureRebuildWorker()
+		halves := make([][]byte, cut*set.k)
+		for i, b := range have {
+			if b == nil {
+				continue
+			}
+			cp := append([]byte(nil), b...)
+			if set.uncut {
+				halves[i] = cp
+			} else {
+				h := (len(cp) + 1) / 2
+				halves[2*i], halves[2*i+1] = cp[:h], cp[h:]
+			}
+		}
+		reps := make([]fec.Repair, len(set.repairs))
+		for i, r := range set.repairs {
+			reps[i] = fec.Repair{Seed: r.seed, Coded: append([]byte(nil), r.coded...)}
+		}
+		req := rebuildReq{first: set.first, cut: cut, e: set.e, missing: missing, halves: halves, repairs: reps}
+		select {
+		case c.rebuildIn <- req:
+			set.rebuilding = true
+			set.rebuiltGot = set.got
+			set.rebuiltReps = len(set.repairs)
+			return
+		default:
+			// Queue full: fall through to synchronous rebuild so recovery does not stall.
+		}
 	}
 	halves := make([][]byte, cut*set.k)
 	for i, b := range have {

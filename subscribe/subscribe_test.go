@@ -250,3 +250,19 @@ func TestParseURIWithAChain(t *testing.T) {
 		t.Fatalf("the link of %+v came back as %+v (%v)", n, back, err)
 	}
 }
+
+func TestCurrentTCPAndAuto(t *testing.T) {
+	for _, tr := range []string{"tcp", "auto", "faketcp-auto", "udp"} {
+		n := Node{Server: "example.test:443", Name: "test", Transport: tr, Password: "example", Obfs: true}
+		if tr == "tcp" {
+			n.SNI = "example.test"
+		}
+		got, err := ParseURI(n.URI())
+		if tr == "auto" {
+			n.Transport = "faketcp-auto"
+		}
+		if err != nil || got != n {
+			t.Fatalf("transport %s: got %+v, %v", tr, got, err)
+		}
+	}
+}

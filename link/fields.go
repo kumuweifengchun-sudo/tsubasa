@@ -399,6 +399,10 @@ func (l *Link) told(fields []byte, path uint8, now time.Time, wake bool) (evs []
 		case tag == frame.FieldHops:
 			c.hopsAt.Store(0)
 			evs = append(evs, Event{Type: EventHops, Hops: parseHops(v)})
+		case tag == frame.FieldRekey && len(v) == 4:
+			if l.sess.Has(crypto.CapRekey) {
+				_ = l.sess.AdoptRekey(binary.BigEndian.Uint32(v), now)
+			}
 		case tag == frame.FieldSeen:
 			c.mu.Lock()
 			for ; len(v) >= 3; v = v[3:] {

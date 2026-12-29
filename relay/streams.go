@@ -82,12 +82,13 @@ func (ss *serverSession) leaves(k streamKey) {
 
 // serverStreams is one client's stream connection on a server.
 type serverStreams struct {
-	conn *rstream.Conn
-	cur  atomic.Pointer[serverSession] // the session the client last sent a stream packet on; nil: it is one that goes on (hold.go), and the client is not back
-	path streamPaths
-	key  *serverKey
-	from netip.Addr   // where the client was when it opened the connection
-	told atomic.Int32 // the width what it was told of the path was found at, until it has gone by it; -1: told nothing
+	conn  *rstream.Conn
+	cur   atomic.Pointer[serverSession] // the session the client last sent a stream packet on; nil: it is one that goes on (hold.go), and the client is not back
+	path  streamPaths
+	key   *serverKey
+	token uint32
+	from  netip.Addr   // where the client was when it opened the connection
+	told  atomic.Int32 // the width what it was told of the path was found at, until it has gone by it; -1: told nothing
 
 	// Of one that goes on (hold.go):
 	overhead  int
@@ -114,9 +115,12 @@ func (s *Server) onStream(ctx context.Context, ss *serverSession, ev link.Event)
 		return
 	}
 	k := streamKey{ss.key, ev.Token}
-	s.streamMu.Lock()
-	st := s.streamConns[k]
-	s.streamMu.Unlock()
+	st := ss.curStream.Load()
+	if st == nil || st.key != ss.key || st.token != ev.Token {
+		s.streamMu.Lock()
+		st = s.streamConns[k]
+		s.streamMu.Unlock()
+	}
 	if st == nil {
 		if ctx.Err() != nil || rstream.IsFarewell(ev.Data) {
 			// The server is stopping: one started now would end at once, and
@@ -152,8 +156,10 @@ func (st *serverStreams) goesOn(ss *serverSession) (was *serverSession) {
 	if was = st.cur.Swap(ss); was != ss {
 		if was != nil {
 			was.comesBack.Store(false)
+			was.curStream.CompareAndSwap(st, nil)
 		}
 		ss.comesBack.Store(true)
+		ss.curStream.Store(st)
 	}
 	return was
 }
@@ -170,6 +176,10 @@ func (st *serverStreams) link() *link.Link {
 // of one may be there before anything else of it, and waits for that.
 func (s *Server) onDatagram(ss *serverSession, token uint32, stream uint64, p []byte) {
 	k := streamKey{ss.key, token}
+	if st := ss.curStream.Load(); st != nil && st.key == ss.key && st.token == token {
+		st.conn.Datagram(stream, p)
+		return
+	}
 	s.streamMu.Lock()
 	st := s.streamConns[k]
 	if past := ss.past.Load(); st == nil && (past == nil || past.streamKey != k) {
@@ -305,7 +315,7 @@ func (s *Server) newServerStreams(ctx context.Context, k streamKey, ss *serverSe
 		if s.streamConns == nil {
 			s.streamConns = make(map[streamKey]*serverStreams)
 		}
-		st = &serverStreams{batch: newBatchWriter(s.conn), key: ss.key, from: addr}
+		st = &serverStreams{batch: newBatchWriter(s.conn), key: ss.key, token: token, from: addr}
 		st.told.Store(int32(level))
 		st.goesOn(ss)
 		cfg := s.streamConfig(st, token)
@@ -522,6 +532,7 @@ func (s *Server) acceptStreams(ctx context.Context, k streamKey, st *serverStrea
 	if s.streamConns[k] == st {
 		delete(s.streamConns, k)
 		if ss != nil { // else its client is not back
+			ss.curStream.CompareAndSwap(st, nil)
 			ss.leaves(k)
 		}
 	}
@@ -820,39 +831,112 @@ func dialWithIPPolicy(
 		if len(v4) == 0 && len(v6) == 0 {
 			return nil, fmt.Errorf("no addresses found for %q", host)
 		}
-		var lastErr error
-		if len(v4) > 0 {
-			v4Ctx := ctx
-			var cancel context.CancelFunc
-			if len(v6) > 0 {
-				budget := streamIPv4FallbackMax
-				if dl, ok := ctx.Deadline(); ok {
-					if half := time.Until(dl) / 2; half < budget {
-						budget = half
+		if len(v4) > 0 && len(v6) > 0 && strings.HasPrefix(network, "tcp") {
+			// RFC 8305-style Happy Eyeballs: stagger IPv6 attempt by 250ms while keeping IPv4 preferred.
+			raceCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			type res struct {
+				conn net.Conn
+				err  error
+			}
+			ch := make(chan res, 2)
+			v4Done := make(chan struct{})
+			v4Won := make(chan struct{})
+			go func() {
+				defer close(v4Done)
+				var err error
+				for _, ip := range v4 {
+					c, e := dial(raceCtx, network+"4", net.JoinHostPort(ip, port))
+					if e == nil {
+						close(v4Won)
+						ch <- res{conn: c}
+						return
+					}
+					err = e
+					if raceCtx.Err() != nil {
+						break
 					}
 				}
-				if budget > 0 {
-					v4Ctx, cancel = context.WithTimeout(ctx, budget)
+				ch <- res{err: err}
+			}()
+			stagger := 250 * time.Millisecond
+			if dl, ok := ctx.Deadline(); ok {
+				if half := time.Until(dl) / 2; half < stagger {
+					stagger = max(half, time.Millisecond)
 				}
 			}
-			for _, ip := range v4 {
-				conn, err := dial(v4Ctx, network+"4", net.JoinHostPort(ip, port))
-				if err == nil {
-					if cancel != nil {
-						cancel()
+			go func() {
+				t := time.NewTimer(stagger)
+				select {
+				case <-t.C:
+				case <-v4Won:
+					t.Stop()
+					ch <- res{}
+					return
+				case <-v4Done:
+					t.Stop()
+				case <-raceCtx.Done():
+					t.Stop()
+					ch <- res{err: raceCtx.Err()}
+					return
+				}
+				select {
+				case <-v4Won:
+					ch <- res{}
+					return
+				default:
+				}
+				if raceCtx.Err() != nil {
+					ch <- res{err: raceCtx.Err()}
+					return
+				}
+				var err error
+				for _, ip := range v6 {
+					c, e := dial(raceCtx, network+"6", net.JoinHostPort(ip, port))
+					if e == nil {
+						ch <- res{conn: c}
+						return
 					}
+					err = e
+					if raceCtx.Err() != nil {
+						break
+					}
+				}
+				ch <- res{err: err}
+			}()
+			var lastErr error
+			for i := range 2 {
+				r := <-ch
+				if r.err == nil && r.conn != nil {
+					cancel()
+					if rem := 1 - i; rem > 0 {
+						go func() {
+							for range rem {
+								if loser := <-ch; loser.conn != nil {
+									_ = loser.conn.Close()
+								}
+							}
+						}()
+					}
+					return r.conn, nil
+				}
+				if r.err != nil {
+					lastErr = r.err
+				}
+			}
+			return nil, lastErr
+		}
+		var lastErr error
+		if len(v4) > 0 {
+			for _, ip := range v4 {
+				conn, err := dial(ctx, network+"4", net.JoinHostPort(ip, port))
+				if err == nil {
 					return conn, nil
 				}
 				lastErr = err
-				if ctx.Err() != nil || v4Ctx.Err() != nil {
-					break
+				if ctx.Err() != nil {
+					return nil, lastErr
 				}
-			}
-			if cancel != nil {
-				cancel()
-			}
-			if ctx.Err() != nil {
-				return nil, lastErr
 			}
 		}
 		for _, ip := range v6 {
@@ -871,40 +955,7 @@ func dialWithIPPolicy(
 	}
 }
 
-var (
-	cgnatPrefix  = netip.MustParsePrefix("100.64.0.0/10")
-	ipv4Bcast    = netip.AddrFrom4([4]byte{255, 255, 255, 255})
-	hostIPsMu    sync.Mutex
-	hostIPsAt    time.Time
-	hostIPsCache map[netip.Addr]struct{}
-)
-
-func isHostInterfaceIP(a netip.Addr) bool {
-	now := time.Now()
-	hostIPsMu.Lock()
-	if hostIPsCache == nil || now.Sub(hostIPsAt) > 30*time.Second {
-		m := make(map[netip.Addr]struct{})
-		if addrs, err := net.InterfaceAddrs(); err == nil {
-			for _, ifa := range addrs {
-				switch v := ifa.(type) {
-				case *net.IPNet:
-					if ip, ok := netip.AddrFromSlice(v.IP); ok {
-						m[ip.Unmap()] = struct{}{}
-					}
-				case *net.IPAddr:
-					if ip, ok := netip.AddrFromSlice(v.IP); ok {
-						m[ip.Unmap()] = struct{}{}
-					}
-				}
-			}
-		}
-		hostIPsCache = m
-		hostIPsAt = now
-	}
-	_, ok := hostIPsCache[a]
-	hostIPsMu.Unlock()
-	return ok
-}
+var ipv4Bcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
 
 func refuseLocalTarget(_, address string, _ syscall.RawConn, allowPrivate bool) error {
 	ap, err := netip.ParseAddrPort(address)
@@ -916,7 +967,7 @@ func refuseLocalTarget(_, address string, _ syscall.RawConn, allowPrivate bool) 
 		return fmt.Errorf("refusing a stream to %v", a)
 	}
 	if !allowPrivate {
-		if a.IsPrivate() || cgnatPrefix.Contains(a) || isHostInterfaceIP(a) {
+		if !isPublicTarget(a) {
 			return fmt.Errorf("refusing a stream to private/host address %v", a)
 		}
 	}
@@ -933,6 +984,8 @@ func (s *Server) migrateStreams(old, ss *serverSession) {
 	s.streamMu.Lock()
 	for _, cs := range s.streamConns {
 		if cs.cur.CompareAndSwap(old, ss) {
+			old.curStream.CompareAndSwap(cs, nil)
+			ss.curStream.Store(cs)
 			cs.conn.Wake()
 		}
 	}

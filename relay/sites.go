@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/link"
 )
 
@@ -212,18 +211,13 @@ func (c Config) siteName() string {
 	return c.Sites.names(c.LookName, c.PSK, c.to, 0)[0]
 }
 
-// siteOf is the site that the next flow of a path of l's session asks for: the same as its last
-// one, unless that was cut off meanwhile. Each path has its own where the server stands for them
-// all, as the connections of a page go to several.
-func (c Config) siteOf(l *link.Link, path uint8) string {
+// siteOf keeps all paths to the same server IP on the active SNI until a block triggers rotation.
+func (c Config) siteOf(l *link.Link, _ uint8) string {
 	names := c.Sites.names(c.LookName, c.PSK, c.server, 0)
 	if c.site != "" && slices.Contains(names, c.site) {
 		return c.site
 	}
-	if !l.PeerAnnounced(crypto.CapElsewhere) {
-		path = 0
-	}
-	return names[(c.nth+int(path))%len(names)]
+	return names[c.nth%len(names)]
 }
 
 // ports is the ports of a server as last kept, and keep keeps them.

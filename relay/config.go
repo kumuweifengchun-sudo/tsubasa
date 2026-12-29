@@ -25,7 +25,7 @@ func (c Config) Validate() error {
 		return err
 	}
 	switch c.Transport {
-	case "", "udp", "faketcp", "auto":
+	case "", "udp", "tcp", "faketcp", "auto":
 	default:
 		return fmt.Errorf("relay config: invalid transport %q", c.Transport)
 	}
@@ -51,10 +51,13 @@ func (c Config) Validate() error {
 	}
 	switch c.Look {
 	case "":
-		if c.LookName != "" {
+		if c.LookName != "" && c.Transport != "tcp" {
 			return fmt.Errorf("relay config: a look's name without the look")
 		}
 	case "quic":
+		if c.Transport == "tcp" {
+			return errors.New("relay config: QUIC look cannot be combined with TCP")
+		}
 		if c.Obfs {
 			return fmt.Errorf("relay config: the QUIC look takes the obfuscation's place; set one of them")
 		}
@@ -84,6 +87,9 @@ func (c Config) Validate() error {
 		if err := ftcp.validateLinkBudget(); err != nil {
 			return fmt.Errorf("relay config auto/faketcp: %w", err)
 		}
+		return nil
+	}
+	if c.Transport == "tcp" {
 		return nil
 	}
 	return c.validateLinkBudget()

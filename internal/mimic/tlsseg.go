@@ -351,8 +351,9 @@ type SegAcceptor struct {
 }
 
 type segFlight struct {
-	born   time.Time
-	head   segPart   // what a hello begins with, as far as it is there without a gap
+	born      time.Time
+	answering bool      // true while answerTLSSegments runs outside a.mu
+	head      segPart   // what a hello begins with, as far as it is there without a gap
 	others []segPart // segments that came without one, or behind a gap
 	answer [][]byte
 	sentAt time.Time
@@ -386,10 +387,20 @@ func (a *SegAcceptor) Offer(from SegFrom, seg []byte) SegOffered {
 	}
 	if f == nil {
 		if len(a.flights) >= acceptorMaxFlights {
+			var oldestAddr netip.AddrPort
+			var oldestBorn time.Time
+			found := false
 			for addr, old := range a.flights {
 				if now.Sub(old.born) > acceptorRemember {
 					delete(a.flights, addr)
+					continue
 				}
+				if old.answer == nil && (!found || old.born.Before(oldestBorn)) {
+					oldestAddr, oldestBorn, found = addr, old.born, true
+				}
+			}
+			if len(a.flights) >= acceptorMaxFlights && found {
+				delete(a.flights, oldestAddr)
 			}
 			if len(a.flights) >= acceptorMaxFlights {
 				return SegOffered{Verdict: SegWait}
@@ -414,20 +425,35 @@ func (a *SegAcceptor) Offer(from SegFrom, seg []byte) SegOffered {
 		f.sentAt = now
 		return SegOffered{Verdict: SegRepeat, Out: f.answer}
 	}
+	if f.answering {
+		return SegOffered{Verdict: SegWait}
+	}
 	record, ours := f.gather(from.At, seg)
 	if ours && record == nil {
 		return SegOffered{Verdict: SegWait}
 	}
+	most := from.Most
+	if most <= 0 {
+		most = TLSSegment
+	}
+	var recordCopy []byte
+	if ours {
+		recordCopy = bytes.Clone(record)
+	}
+	f.answering = true
+	// Run crypto verification outside SegAcceptor.mu to avoid blocking other handshakes.
+	a.mu.Unlock()
 	var segments [][]byte
 	var sess *crypto.Session
 	var path *crypto.PathJoin
 	key, err := 0, ErrNotOurs
 	if ours {
-		most := from.Most
-		if most <= 0 {
-			most = TLSSegment
-		}
-		segments, sess, key, path, err = a.srv.answerTLSSegments(record, most, a.Refuse)
+		segments, sess, key, path, err = a.srv.answerTLSSegments(recordCopy, most, a.Refuse)
+	}
+	a.mu.Lock()
+	f.answering = false
+	if cur := a.flights[from.Addr]; cur != f {
+		return SegOffered{Verdict: SegNotOurs, Err: err}
 	}
 	switch {
 	case errors.Is(err, ErrRefusedKey):
@@ -438,8 +464,8 @@ func (a *SegAcceptor) Offer(from SegFrom, seg []byte) SegOffered {
 		return SegOffered{Verdict: SegNotOurs, Err: err}
 	}
 	f.head, f.others = segPart{}, nil
-	f.answer, f.hello, f.sentAt = segments, record, now
-	return SegOffered{Verdict: SegAnswered, Out: segments, Session: sess, Path: path, Key: key, Name: askedName(record[recHeaderLen:]), Err: err}
+	f.answer, f.hello, f.sentAt = segments, recordCopy, now
+	return SegOffered{Verdict: SegAnswered, Out: segments, Session: sess, Path: path, Key: key, Name: askedName(recordCopy[recHeaderLen:]), Err: err}
 }
 
 // gather puts a segment to those that came, and is the hello's record once it is whole. It is not ours when a connection

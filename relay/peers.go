@@ -110,42 +110,111 @@ type keyring struct {
 // continuously, holding at most one second's worth. While it is spent, datagrams
 // that would need the trial are dropped untried. One from an address the server
 // already knows the key for needs no trial of every key, and is never dropped.
-type trialGate struct {
-	mu     sync.Mutex
+type trialBucket struct {
 	credit time.Duration
 	at     time.Time
 }
 
-// trialBudget is the share of each second that may go into failed key trials: a
-// tenth of one core, which leaves a one-core server nine tenths for its sessions.
-const trialBudget = 100 * time.Millisecond
+type trialGate struct {
+	mu      sync.Mutex
+	trialBucket
+	sources map[netip.Prefix]*trialBucket
+}
+
+const (
+	trialBudget      = 100 * time.Millisecond
+	trialSrcBudget   = 15 * time.Millisecond
+	trialMaxSources  = 4096
+)
+
+func sourcePrefix(a netip.Addr) netip.Prefix {
+	a = a.Unmap()
+	if a.Is4() {
+		return netip.PrefixFrom(a, 24).Masked()
+	}
+	return netip.PrefixFrom(a, 48).Masked()
+}
+
+func (b *trialBucket) refill(now time.Time, budget time.Duration) {
+	if b.at.IsZero() {
+		b.credit = budget
+	} else if dt := now.Sub(b.at); dt > 0 {
+		b.credit += time.Duration(float64(dt) * float64(budget) / float64(time.Second))
+		if b.credit > budget {
+			b.credit = budget
+		}
+	}
+	b.at = now
+}
 
 // open reports whether a trial may be made at now.
 func (g *trialGate) open(now time.Time) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.refill(now)
+	g.refill(now, trialBudget)
 	return g.credit > 0
+}
+
+// openFrom reports whether a trial from addr may be made under both per-prefix and global budgets.
+func (g *trialGate) openFrom(addr netip.Addr, now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.refill(now, trialBudget)
+	if g.credit <= 0 {
+		return false
+	}
+	if !addr.IsValid() {
+		return true
+	}
+	if g.sources == nil {
+		return true
+	}
+	pfx := sourcePrefix(addr)
+	if b, ok := g.sources[pfx]; ok {
+		b.refill(now, trialSrcBudget)
+		return b.credit > 0
+	}
+	return true
 }
 
 // spent records that a trial which authenticated nothing took d.
 func (g *trialGate) spent(d time.Duration, now time.Time) {
 	g.mu.Lock()
-	g.refill(now)
+	g.refill(now, trialBudget)
 	g.credit -= d
 	g.mu.Unlock()
 }
 
-func (g *trialGate) refill(now time.Time) {
-	if g.at.IsZero() {
-		g.credit = trialBudget
-	} else if dt := now.Sub(g.at); dt > 0 {
-		g.credit += time.Duration(float64(dt) * float64(trialBudget) / float64(time.Second))
-		if g.credit > trialBudget {
-			g.credit = trialBudget
-		}
+// spentFrom records a failed trial duration against both the source prefix and the global budget.
+func (g *trialGate) spentFrom(addr netip.Addr, d time.Duration, now time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.refill(now, trialBudget)
+	g.credit -= d
+	if !addr.IsValid() {
+		return
 	}
-	g.at = now
+	if g.sources == nil {
+		g.sources = make(map[netip.Prefix]*trialBucket)
+	}
+	pfx := sourcePrefix(addr)
+	b := g.sources[pfx]
+	if b == nil {
+		if len(g.sources) >= trialMaxSources {
+			for k, v := range g.sources {
+				if now.Sub(v.at) > 5*time.Second || len(g.sources) >= trialMaxSources {
+					delete(g.sources, k)
+				}
+				if len(g.sources) < trialMaxSources {
+					break
+				}
+			}
+		}
+		b = &trialBucket{}
+		g.sources[pfx] = b
+	}
+	b.refill(now, trialSrcBudget)
+	b.credit -= d
 }
 
 // errBusy is a handshake dropped untried: see trialGate.
@@ -299,12 +368,12 @@ func (k *keyring) reserve(keys []*serverKey) {
 // key is reported as a failure, after logging why.
 func (k *keyring) accept(cfg Config, pkt []byte, only int, from *net.UDPAddr) (resp [][]byte, sess *crypto.Session, key *serverKey, err error) {
 	start := time.Now()
-	if only < 0 && !k.gate.open(start) {
+	if only < 0 && !k.gate.openFrom(placeAt(from).Addr(), start) {
 		return nil, nil, nil, errBusy
 	}
 	resp, sess, i, err := k.resp.AcceptKey(pkt, only, placeAt(from).Addr())
 	if only < 0 && errors.Is(err, crypto.ErrAuth) {
-		k.gate.spent(time.Since(start), time.Now())
+		k.gate.spentFrom(placeAt(from).Addr(), time.Since(start), time.Now())
 	}
 	if err != nil {
 		// A response beside the error is for a peer that authenticated, and has its answer

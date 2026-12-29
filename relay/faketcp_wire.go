@@ -308,6 +308,9 @@ func parseFakeTCPListenAddr(addr string) (netip.AddrPort, error) {
 // ("auto"), where no other program has one of them for TCP. reusePort asks for SO_REUSEPORT on the UDP socket so Config.Workers
 // > 1 can open sibling receive sockets (Linux); it is ignored for fake-TCP.
 func ListenWire(addr, transport string, reusePort bool) (packetWire, error) {
+	if transport == "tcp" {
+		return listenTCPWire(addr)
+	}
 	if transport == "faketcp" {
 		return ListenFakeTCP(addr)
 	}

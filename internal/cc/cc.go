@@ -526,7 +526,7 @@ func (e *Estimator) OnAck(a Ack, now time.Time) Sample {
 		}
 		e.lastSentAt = si.at
 	}
-	if e.limitedUntil > 0 && a.Bytes > e.limitedUntil {
+	if e.limitedUntil > 0 && (e.ackSum > e.limitedUntil || e.queue > time.Duration(float64(r.minRTT)*(startupQueueRTT-1))+2*time.Millisecond && r.minRTT > 0) {
 		e.limitedUntil = 0
 	}
 	if e.lengths == nil {

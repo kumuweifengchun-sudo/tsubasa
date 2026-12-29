@@ -69,6 +69,9 @@ func (s *Server) awake(ss *serverSession) {
 
 // streamsOf is the stream connection of the client that ss is with, nil if it has none.
 func (s *Server) streamsOf(ss *serverSession) *serverStreams {
+	if st := ss.curStream.Load(); st != nil && st.cur.Load() == ss {
+		return st
+	}
 	s.streamMu.Lock()
 	defer s.streamMu.Unlock()
 	for _, st := range s.streamConns {
@@ -143,6 +146,7 @@ func (s *Server) forget(resting []*serverSession) (n int) {
 		over := s.sessions[ss.link.ID()] == ss && ss.resting()
 		if over {
 			delete(s.sessions, ss.link.ID())
+			s.publishSessionsLocked()
 		}
 		s.mu.Unlock()
 		if !over {
@@ -177,9 +181,9 @@ const tcpSays = 45 * time.Second
 func (c *Client) beat() time.Duration {
 	switch own := c.cfg().keepalive >= 15*time.Second; { // the default, and not one a short-lived translator needs
 	case own && c.cfg().lookQUIC():
-		return flowSays
+		return 22*time.Second + time.Duration(mrand.Int64N(int64(6*time.Second)))
 	case own && c.cfg().lookSegments():
-		return tcpSays
+		return 35*time.Second + time.Duration(mrand.Int64N(int64(20*time.Second)))
 	}
 	return jittered(c.cfg().keepalive)
 }

@@ -1104,27 +1104,62 @@ func solveWide(have, picked, rows, inv [][]byte, e int, rhs [][]byte, out []byte
 	addSum(b, rhs, inv)
 }
 
-// lengths4 returns the first four distinct source lengths (<= e-symLenHdr) on
-// the stack, plus whether any non-empty source falls outside them.
+// lengths4 returns up to four distinct source lengths (<= e-symLenHdr) on the stack,
+// pinning the max length (e-symLenHdr) when present and preferring the most frequent lengths.
 func lengths4(src [][]byte, e int) (seen [4]int, n int, rest bool) {
+	maxL := e - symLenHdr
+	var counts [4]int
+	var hasMax bool
+	var extraCount int
+	var top [8]struct{ l, c int }
+	topN := 0
 	for _, p := range src {
 		l := len(p)
-		if l == 0 || l > e-symLenHdr {
+		if l == 0 || l > maxL {
 			rest = rest || l > 0
 			continue
 		}
-		t := 0
-		for t < n && seen[t] != l {
-			t++
+		if l == maxL {
+			hasMax = true
+			continue
 		}
-		if t == n {
-			if n == len(seen) {
-				rest = true
-				continue
+		found := false
+		for i := range topN {
+			if top[i].l == l {
+				top[i].c++
+				found = true
+				break
 			}
-			seen[n] = l
-			n++
 		}
+		if !found {
+			if topN < len(top) {
+				top[topN] = struct{ l, c int }{l, 1}
+				topN++
+			} else {
+				extraCount++
+			}
+		}
+	}
+	if hasMax {
+		seen[n] = maxL
+		n++
+	}
+	for n < len(seen) && topN > 0 {
+		bestIdx := 0
+		for i := 1; i < topN; i++ {
+			if top[i].c > top[bestIdx].c {
+				bestIdx = i
+			}
+		}
+		seen[n] = top[bestIdx].l
+		counts[n] = top[bestIdx].c
+		n++
+		topN--
+		top[bestIdx] = top[topN]
+	}
+	_ = counts
+	if topN > 0 || extraCount > 0 {
+		rest = true
 	}
 	return seen, n, rest
 }

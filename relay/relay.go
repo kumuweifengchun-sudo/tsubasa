@@ -92,6 +92,9 @@ type Config struct {
 	// packet after is a QUIC short-header packet, in the obfuscation's place.
 	// See look.go. A server answers a look whether it has one or not.
 	Look string
+	// Hello (Client) selects the strong-bound browser fingerprint profile under a look
+	// ("chrome", "firefox", "safari", "edge"; empty defaults to "chrome").
+	Hello string
 	// LookName (Client) is the name of the site the look's handshake asks for. Empty, or cut off
 	// on the way: the client chooses (sites.go). Sites is what is known of such names, shared, or
 	// nil for one of its own.
@@ -612,6 +615,7 @@ type Server struct {
 
 	mu       sync.RWMutex
 	sessions map[uint32]*serverSession
+	sessView atomic.Pointer[map[uint32]*serverSession]
 	reaper   due.Timer
 	// sole is what every session's datagrams are under, where that is one
 	// thing: they are then read under it, and nothing is tried (recvLoop).
@@ -755,6 +759,7 @@ type serverSession struct {
 	rbDue     time.Time       // the time rbTimer is set for; zero when it is not
 	done      chan struct{}   // closed when the session is reaped
 	born      uint64          // its number among the server's sessions, in the order made
+	curStream atomic.Pointer[serverStreams]
 
 	asker asker                         // tend's own
 	after atomic.Pointer[serverSession] // the session this one has just taken the place of, until its asker has taken over that one's
@@ -915,6 +920,21 @@ func NewServer(conn packetWire, upstream *net.UDPAddr, cfg Config) *Server {
 		setUDPBuffers(c)
 		return &udpUpstream{c: c}, nil
 	}
+	if tw, ok := conn.(*tcpServerWire); ok {
+		keys := s.keys
+		tw.setConfig(cfg.LookTarget, func(random, sessionID []byte) bool {
+			list := keys.keys.Load()
+			if list == nil {
+				return false
+			}
+			for _, k := range *list {
+				if k != nil && !k.removed.Load() && verifyTCPTLSTag(k.psk, random, sessionID) {
+					return true
+				}
+			}
+			return false
+		})
+	}
 	return s
 }
 
@@ -952,13 +972,13 @@ func (s *Server) unwrap(pkt []byte, addr *net.UDPAddr, underTCP bool) (inner []b
 		w = ss.worn
 	default:
 		start := time.Now()
-		if !s.keys.gate.open(start) {
+		if !s.keys.gate.openFrom(from.Addr(), start) {
 			return nil, worn{}, nil, false // see trialGate
 		}
 		if !slices.ContainsFunc(s.keys.list(), func(k *serverKey) bool {
 			return fits(worn{k, veiled, false}) || fits(worn{k, veiled, true}) || fits(worn{k, looking, false}) || fits(worn{k, looking, true})
 		}) {
-			s.keys.gate.spent(time.Since(start), time.Now())
+			s.keys.gate.spentFrom(from.Addr(), time.Since(start), time.Now())
 			return nil, worn{}, nil, false
 		}
 	}
@@ -969,12 +989,25 @@ func (s *Server) unwrap(pkt []byte, addr *net.UDPAddr, underTCP bool) (inner []b
 	return inner, w, ss, err == nil
 }
 
+func (s *Server) publishSessionsLocked() {
+	snap := make(map[uint32]*serverSession, len(s.sessions))
+	for k, v := range s.sessions {
+		snap[k] = v
+	}
+	s.sessView.Store(&snap)
+}
+
 // session is the session named sid, if it is under w. A bare w is any key's:
 // nothing in a bare datagram says which.
 func (s *Server) session(sid uint32, w worn) *serverSession {
-	s.mu.Lock()
-	ss := s.sessions[sid]
-	s.mu.Unlock()
+	var ss *serverSession
+	if view := s.sessView.Load(); view != nil {
+		ss = (*view)[sid]
+	} else {
+		s.mu.RLock()
+		ss = s.sessions[sid]
+		s.mu.RUnlock()
+	}
 	if ss == nil || ss.as != w.as || w.key != nil && ss.key != w.key {
 		return nil
 	}
@@ -984,8 +1017,8 @@ func (s *Server) session(sid uint32, w worn) *serverSession {
 // hinted is what a datagram from from was last under: from its address and
 // port (exact), or failing that from its address.
 func (s *Server) hinted(from netip.AddrPort) (w worn, exact, ok bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if w, ok = s.hints[from]; ok {
 		return w, true, true
 	}
@@ -1164,6 +1197,13 @@ func (s *Server) recvLoop(ctx context.Context, conn packetWire) error {
 	}
 	defer untilDone(ctx, conn)()
 	defer untilDone(s.holding, conn)()
+	if reader := newServerReader(conn, s.holding); reader != nil && s.holding.Err() == nil {
+		return reader(ctx, func(pkt []byte, addr *net.UDPAddr) {
+			if s.holding.Err() == nil {
+				s.dispatchPacket(ctx, pkt, addr, conn, fake, underTCP)
+			}
+		})
+	}
 	buf := make([]byte, maxDatagram)
 	for ctx.Err() == nil && s.holding.Err() == nil {
 		n, addr, err := conn.ReadFromUDP(buf)
@@ -1176,47 +1216,48 @@ func (s *Server) recvLoop(ctx context.Context, conn packetWire) error {
 			}
 			return err
 		}
-		pkt := buf[:n]
-		behind := mimic.IsEarly(pkt)
-		if x := s.cfg.Mesh; x != nil && (x.atDoor(pkt, addr) || x.tookFromTable(pkt, addr.AddrPort())) || s.wasHere(conn, pkt, addr, underTCP) {
-			continue
-		}
-		// The datagram is taken from the read buffer as it is, and unwrapped
-		// and decrypted there: what handle keeps of it is a copy.
-		if w := s.sole.Load(); w != nil {
-			sh := w.shaper(underTCP)
-			if sid, ok := sh.PeekSID(pkt); ok {
-				if ss := s.session(sid, *w); ss != nil {
-					if inner, err := sh.UnwrapIn(pkt); err == nil {
-						if behind {
-							ss.cameBack(inner[4]&0x7f, addr)
-						}
-						s.handle(ctx, inner, addr, ss, conn)
-						continue
+		s.dispatchPacket(ctx, buf[:n], addr, conn, fake, underTCP)
+	}
+	return nil
+}
+
+func (s *Server) dispatchPacket(ctx context.Context, pkt []byte, addr *net.UDPAddr, conn packetWire, fake *faketcpServerConn, underTCP bool) {
+	behind := mimic.IsEarly(pkt)
+	if x := s.cfg.Mesh; x != nil && (x.atDoor(pkt, addr) || x.tookFromTable(pkt, addr.AddrPort())) || s.wasHere(conn, pkt, addr, underTCP) {
+		return
+	}
+	if w := s.sole.Load(); w != nil {
+		sh := w.shaper(underTCP)
+		if sid, ok := sh.PeekSID(pkt); ok {
+			if ss := s.session(sid, *w); ss != nil {
+				if inner, err := sh.UnwrapIn(pkt); err == nil {
+					if behind {
+						ss.cameBack(inner[4]&0x7f, addr)
 					}
+					s.handle(ctx, inner, addr, ss, conn)
+					return
 				}
 			}
 		}
-		inner, w, ss, ok := s.unwrap(pkt, addr, underTCP)
-		switch {
-		case ok && ss != nil:
-			if behind {
-				ss.cameBack(inner[4]&0x7f, addr)
-			}
-			s.handle(ctx, inner, addr, ss, conn)
-		case ok:
-			if !s.accept(ctx, inner, addr, w) && underTCP {
-				s.lookSegment(ctx, pkt, addr, fake) // the second of a hello may begin with zeros too
-			}
-		case underTCP:
-			s.lookSegment(ctx, pkt, addr, fake)
-		case len(pkt) > 0 && pkt[0]&0x80 != 0:
-			s.lookLong(ctx, pkt, addr) // a long header: a handshake flight, or a stranger's
-		default:
-			s.lookStray(pkt, addr)
-		}
 	}
-	return nil
+	inner, w, ss, ok := s.unwrap(pkt, addr, underTCP)
+	switch {
+	case ok && ss != nil:
+		if behind {
+			ss.cameBack(inner[4]&0x7f, addr)
+		}
+		s.handle(ctx, inner, addr, ss, conn)
+	case ok:
+		if !s.accept(ctx, inner, addr, w) && underTCP {
+			s.lookSegment(ctx, pkt, addr, fake)
+		}
+	case underTCP:
+		s.lookSegment(ctx, pkt, addr, fake)
+	case len(pkt) > 0 && pkt[0]&0x80 != 0:
+		s.lookLong(ctx, pkt, addr)
+	default:
+		s.lookStray(pkt, addr)
+	}
 }
 
 // handle takes one datagram of ss, what it was under removed; from is the
@@ -1684,6 +1725,7 @@ func (s *Server) adopt(ctx context.Context, sess *crypto.Session, w worn, site s
 		return
 	}
 	s.sessions[l.ID()] = ss
+	s.publishSessionsLocked()
 	s.reaper.In(s.cfg.idle(), s.reap)
 	s.mu.Unlock()
 	if err := answer(ss); err != nil {
@@ -1691,6 +1733,7 @@ func (s *Server) adopt(ctx context.Context, sess *crypto.Session, w worn, site s
 		s.mu.Lock()
 		if s.sessions[l.ID()] == ss {
 			delete(s.sessions, l.ID())
+			s.publishSessionsLocked()
 		}
 		s.mu.Unlock()
 		close(ss.done)
@@ -1865,6 +1908,9 @@ func (s *Server) reap() {
 			over = append(over, ss)
 		}
 	}
+	if len(over) > 0 {
+		s.publishSessionsLocked()
+	}
 	if len(s.sessions) > 0 {
 		s.reaper.In(first, s.reap)
 	}
@@ -1921,6 +1967,9 @@ func (s *Server) closeUnheard(ss, cur *serverSession) {
 			old = append(old, o)
 		}
 	}
+	if len(old) > 0 {
+		s.publishSessionsLocked()
+	}
 	s.mu.Unlock()
 	for _, o := range old {
 		s.closeSession(o)
@@ -1974,6 +2023,7 @@ func (s *Server) drop(ss *serverSession) {
 	mine := s.sessions[ss.link.ID()] == ss
 	if mine {
 		delete(s.sessions, ss.link.ID())
+		s.publishSessionsLocked()
 	}
 	s.mu.Unlock()
 	if mine {
@@ -2096,6 +2146,7 @@ func (s *Server) closeAllSessions() {
 		delete(s.sessions, id)
 		sessions = append(sessions, ss)
 	}
+	s.publishSessionsLocked()
 	s.mu.Unlock()
 	for _, ss := range sessions {
 		s.closeSession(ss)
@@ -2206,29 +2257,30 @@ type Client struct {
 	runDone     chan struct{} // closed after every goroutine from the current Start has stopped
 	wireDone    chan struct{} // closed once the wire is, after Start's context is done (WireClosed)
 
-	mu        sync.Mutex
-	serverIdx int
-	tun       wireConn
-	link      *link.Link
-	lastHS    time.Time
-	been      map[string]bool             // servers that this client has been to under a look, and that know one come back
-	nth       int                         // Config.nth of the session
-	failed    int                         // handshakes in a row that nobody answered, at any place
-	wayOut    net.IP                      // the local address the session was made from (watchWayOut)
-	sessionOf string                      // the server the session is with
-	told      string                      // what OnSession was last told (hsMu)
-	exp       explorer                    // the flows it tries (exploreLoop)
-	carryBits atomic.Int32                // tellCarry's
-	changed   news.News                   // the client has taken another session
-	dial      map[string]*dialPlan        // by server: its ports, and which the next handshake goes to (dialports.go)
-	began     netip.AddrPort              // where the session was made
-	lastTX    lastly                      // an application datagram was sent (health)
-	packets   atomic.Int64                // when a packet that is of no stream last went, or came in an exchange still open (exchanging), unix nanoseconds
-	awake     news.News                   // a flow has come back (rest.go)
-	learned   map[string]rstream.Learned  // by server: what the last stream connection there found out (streamMu)
-	ended     atomic.Uint64               // what had crossed when flows of the session were last all over (tendFlows)
-	silence   chan *link.Link             // a session found silent (tend), for failoverLoop
-	doubting  atomic.Pointer[net.UDPAddr] // whose is answered now (beside)
+	mu             sync.Mutex
+	serverIdx      int
+	tun            wireConn
+	link           *link.Link
+	lastHS         time.Time
+	been           map[string]bool            // servers that this client has been to under a look, and that know one come back
+	nth            int                        // Config.nth of the session
+	failed         int                        // handshakes in a row that nobody answered, at any place
+	wayOut         net.IP                     // the local address the session was made from (watchWayOut)
+	sessionOf      string                     // the server the session is with
+	told           string                     // what OnSession was last told (hsMu)
+	exp            explorer                   // the flows it tries (exploreLoop)
+	carryBits      atomic.Int32               // tellCarry's
+	changed        news.News                  // the client has taken another session
+	dial           map[string]*dialPlan       // by server: its ports, and which the next handshake goes to (dialports.go)
+	began          netip.AddrPort             // where the session was made
+	lastTX         lastly                     // an application datagram was sent (health)
+	packets        atomic.Int64               // when a packet that is of no stream last went, or came in an exchange still open (exchanging), unix nanoseconds
+	awake          news.News                  // a flow has come back (rest.go)
+	learned        map[string]rstream.Learned // by server: what the last stream connection there found out (streamMu)
+	ended          atomic.Uint64              // what had crossed when flows of the session were last all over (tendFlows)
+	networkChanged chan struct{}
+	silence        chan *link.Link             // a session found silent (tend), for failoverLoop
+	doubting       atomic.Pointer[net.UDPAddr] // whose is answered now (beside)
 	// last calibration result, replayed onto a fresh link after re-handshake
 	haveCalib bool
 	calWin    sizing.Window
@@ -3150,7 +3202,7 @@ func dialFirst(to []*net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireConn, *
 	}
 	l.EnableObfs(ov)
 	if cfg.lookQUIC() {
-		l.PadWords(lookSettings)
+		l.PadWords(58 + mrand.IntN(48))
 	}
 	// Reports of what this end sends, whether or not it measures by them:
 	// what tells it that the server hears it at all (link.Silent).
@@ -3230,6 +3282,9 @@ func (c Config) dialWire(addr *net.UDPAddr) (wireConn, error) {
 	if c.meets(flowKey(addr)) {
 		return c.Mesh.fromDoor(addr, c.PSK)
 	}
+	if c.Transport == "tcp" {
+		return dialTCPWire(context.Background(), addr, c.Control, c.PSK, c.siteName())
+	}
 	if c.Transport == "faketcp" {
 		if _, _, err := c.wayOut(addr); err != nil {
 			return nil, err
@@ -3292,20 +3347,51 @@ func (c *Client) handshake() error {
 	return nil
 }
 
-// firstSession asks the server the client is set to for a session, and the
-// next while none answers. SwitchTo may make it meanwhile, with the server that
-// was chosen: nothing is waited for then, and what answers later goes unused.
+// NotifyNetworkChange coalesces notifications on the client's failover loop.
+func (c *Client) NotifyNetworkChange() {
+	select {
+	case c.networkChanged <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Client) networkChange(ctx context.Context) {
+	c.hsMu.Lock()
+	defer c.hsMu.Unlock()
+	if c.shut || ctx.Err() != nil || c.currentLink() == nil {
+		return
+	}
+	if c.moveFlows() {
+		return
+	}
+	// A newly established connection may already belong to the old network.
+	if err := c.handshake(); err != nil {
+		c.cfg().logf("reconnect after network change: %v", err)
+	}
+	c.sendAgain()
+}
+
+// firstSession races up to two staggered handshake attempts (250ms apart) across candidate
+// server addresses, installing the first authenticated session and dropping losers.
 func (c *Client) firstSession(ctx context.Context) error {
 	made := make(chan struct{}) // closed by install
 	c.mu.Lock()
 	c.made = made
+	nServers := len(c.servers)
 	c.mu.Unlock()
 	drop := func(got <-chan dialed) {
 		if d := <-got; d.err == nil {
 			_ = d.tun.Close()
 		}
 	}
-	take := func(d dialed) error {
+	dropMany := func(got <-chan dialed, rem int) {
+		go func() {
+			for range rem {
+				drop(got)
+			}
+		}()
+	}
+	take := func(d dialed, rotate bool) error {
 		c.hsMu.Lock() // SwitchTo's and Take's, while they are at it
 		defer c.hsMu.Unlock()
 		select {
@@ -3322,40 +3408,92 @@ func (c *Client) firstSession(ctx context.Context) error {
 		}
 		if d.err != nil {
 			c.cfg().logf("handshake: %v (retrying)", d.err)
-			c.rotateServer() // try the next server (no-op with one)
+			if rotate {
+				c.rotateServer()
+			}
 			return d.err
 		}
 		c.install(d)
 		return nil
 	}
+	const stagger = 250 * time.Millisecond
 	for backoff := 200 * time.Millisecond; ; {
-		others, got := c.changed.Next(), make(chan dialed, 1)
-		go func(s *settings, idx int) { got <- c.dialServer(s, idx, nil) }(c.cfg(), c.ActiveServer())
-		select {
-		case <-ctx.Done():
-			go drop(got)
-			return ctx.Err()
-		case <-made:
-			go drop(got)
-			return nil
-		case <-others: // it is asked by those now (Take)
-			go drop(got)
+		others := c.changed.Next()
+		primaryIdx := c.ActiveServer()
+		cfg := c.cfg()
+		got := make(chan dialed, 2)
+		go func(s *settings, idx int) { got <- c.dialServer(s, idx, nil) }(cfg, primaryIdx)
+
+		var staggerCh <-chan time.Time
+		var timer *time.Timer
+		if nServers > 1 {
+			timer = time.NewTimer(stagger)
+			staggerCh = timer.C
+		}
+		inFlight := 1
+		secondStarted := false
+		resetBackoff := false
+		for inFlight > 0 {
 			select {
+			case <-ctx.Done():
+				if timer != nil {
+					timer.Stop()
+				}
+				dropMany(got, inFlight)
+				return ctx.Err()
 			case <-made:
+				if timer != nil {
+					timer.Stop()
+				}
+				dropMany(got, inFlight)
 				return nil
-			default:
-				continue
+			case <-others:
+				if timer != nil {
+					timer.Stop()
+				}
+				dropMany(got, inFlight)
+				select {
+				case <-made:
+					return nil
+				default:
+					inFlight = 0
+					resetBackoff = true
+				}
+			case <-staggerCh:
+				staggerCh = nil
+				if !secondStarted && nServers > 1 {
+					secondStarted = true
+					backupIdx := (primaryIdx + 1) % nServers
+					inFlight++
+					go func(s *settings, idx int) { got <- c.dialServer(s, idx, nil) }(cfg, backupIdx)
+				}
+			case d := <-got:
+				inFlight--
+				if take(d, inFlight == 0) == nil {
+					if timer != nil {
+						timer.Stop()
+					}
+					if inFlight > 0 {
+						dropMany(got, inFlight)
+					}
+					return nil
+				}
 			}
-		case d := <-got:
-			if take(d) == nil {
-				return nil
-			}
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+		if resetBackoff {
+			backoff = 200 * time.Millisecond
+			continue
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-made:
 			return nil
+		case <-others:
+			continue
 		case <-time.After(backoff):
 			if backoff < 3*time.Second {
 				backoff *= 2
@@ -3727,6 +3865,8 @@ func (c *Client) failoverLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-c.networkChanged:
+			c.networkChange(ctx)
 		case l := <-c.silence:
 			// Every way to the server has left what was put to it unanswered
 			// more times than chance would, less than once in a million

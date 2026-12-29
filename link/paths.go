@@ -208,10 +208,11 @@ type pathSend struct {
 	// keepalives that ask for an answer at once -- and when the latest went;
 	// how many it takes to find the path dead, and how long the latest is
 	// given to be answered, as they stood when it went (asked).
-	asked   int
-	asks    uint64 // every question put on the path
-	askedAt time.Time
-	need    int
+	asked      int
+	asks       uint64 // every question put on the path
+	askedAt    time.Time
+	askedFirst time.Time
+	need       int
 	doubt   int // and to doubt it (Unheard)
 	wait    time.Duration
 	dead    bool // found so, until a report comes
@@ -957,7 +958,7 @@ func (ps *pathSet) loadNow() float64 {
 // what was owed an answer.
 func (ps *pathSet) deadLocked(i int, now time.Time) bool {
 	s := &ps.send[i]
-	if !s.dead && s.asked > 0 && s.asked >= s.need && now.Sub(s.askedAt) >= s.wait {
+	if !s.dead && s.asked > 0 && s.asked >= s.need && now.Sub(s.askedFirst) >= s.wait {
 		s.dead = true
 		ps.news.Tell()
 	}
@@ -981,11 +982,13 @@ func (l *Link) asked(path uint8, now time.Time) {
 	s := &ps.send[path]
 	if s.asked == 0 {
 		s.need, s.doubt, s.wait = need, questions(out, back, doubtChance), wait
+		s.askedFirst = now
 	}
 	s.asked++
 	s.asks++
 	s.askedAt = now
-	due := now.Add(s.wait)
+	nextProbe := max(s.wait/4, 25*time.Millisecond)
+	due := now.Add(min(s.wait, nextProbe))
 	ps.mu.Unlock()
 	l.By(due)
 }

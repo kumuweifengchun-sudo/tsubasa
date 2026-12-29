@@ -53,7 +53,7 @@ type Shape struct {
 
 // DefaultShape is the browser's datagram size and no filler: the shortest
 // answer, which is the one a lossy path completes soonest.
-var DefaultShape = Shape{Datagram: 1250}
+var DefaultShape = Shape{Datagram: 1250, Filler: 2}
 
 // ErrNotOurs is a flight that this build does not answer: no hybrid share, no
 // payload of a browser's size in the extension, or packets that do not parse as
@@ -877,7 +877,7 @@ func (s *Server) flightPlan(name string, returns bool, hsHdr int) (parts []fligh
 // handshake in one short packet where the certificate began, with what the site says next
 // behind it in the same datagram.
 func returning(first []flightPart) (parts []flightPart, replyAt [2]int) {
-	const rest = 235 // the Handshake packet, as captured: 230 to 265
+	rest := 230 + mrand.IntN(36) // jittered within observed browser resume Handshake range (230..265)
 	end := 0
 	for i, dg := range first {
 		for _, p := range dg {

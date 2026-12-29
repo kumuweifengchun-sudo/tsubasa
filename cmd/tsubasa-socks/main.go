@@ -51,7 +51,7 @@ func main() {
 	obfsPrefix := flag.String("obfs-prefix", "tls", "obfs prefix: none|tls")
 	look := flag.String("look", "", "wire disguise: '' or 'quic'")
 	lookName := flag.String("look-name", "", "with -look quic: SNI server name")
-	transport := flag.String("transport", "udp", "datagram transport: udp|faketcp|auto")
+	transport := flag.String("transport", "udp", "datagram transport: udp|tcp|faketcp|auto")
 	paths := flag.Int("paths", 1, "UDP paths to open (1 is recommended on mobile and for streams)")
 	keepalive := flag.Duration("keepalive", 15*time.Second, "keepalive interval (0 disables)")
 	hop := flag.Duration("hop", 0, "re-handshake on fresh source ports after roughly this interval (0 disables)")
@@ -95,6 +95,7 @@ func main() {
 	useLook := *look
 	useLookName := *lookName
 	useTransport := *transport
+	var pubKey string
 
 	if rawLink != "" {
 		node, err := subscribe.ParseURI(rawLink)
@@ -104,8 +105,8 @@ func main() {
 		switch node.Transport {
 		case "", "udp":
 			useTransport = "udp"
-		case "faketcp":
-			useTransport = "faketcp"
+		case "tcp", "faketcp":
+			useTransport = node.Transport
 		case "faketcp-auto":
 			useTransport = "auto"
 		default:
@@ -121,6 +122,7 @@ func main() {
 		if node.Password != "" {
 			pwStr = node.Password
 		}
+		pubKey = node.Pub
 		useObfs = node.Obfs
 		if node.ObfsPrefix != "" {
 			prefix = node.ObfsPrefix
@@ -149,7 +151,7 @@ func main() {
 	}
 
 	calOn := *calibrate
-	if useLook != "" {
+	if useLook != "" || useTransport == "tcp" {
 		explicitCal := false
 		flag.Visit(func(f *flag.Flag) {
 			if f.Name == "calibrate" {
@@ -176,6 +178,16 @@ func main() {
 		Reorder:    false,
 		Paths:      *paths,
 		Hop:        *hop,
+	}
+	if pubKey != "" {
+		pub, err := crypto.ParseStaticPubKey(pubKey)
+		if err != nil {
+			log.Fatalf("tsubasa-socks: pub: %v", err)
+		}
+		cfg.PSK, err = crypto.MixStaticPSK(cfg.PSK, pub)
+		if err != nil {
+			log.Fatalf("tsubasa-socks: mix pub: %v", err)
+		}
 	}
 	cfg.Calib.DiscoverMTU = *pmtu
 	if *maxRate != "" {

@@ -168,8 +168,9 @@ func ackFrame(numbers []uint64) []byte {
 			runs = append(runs, run{pn, pn})
 		}
 	}
+	ackDelay := uint64(10 + mrand.IntN(191))
 	b := appendVarint([]byte{FrameAck}, runs[0].last, 0)
-	b = appendVarint(append(b, 0), uint64(len(runs)-1), 0)
+	b = appendVarint(appendVarint(b, ackDelay, 0), uint64(len(runs)-1), 0)
 	b = appendVarint(b, runs[0].last-runs[0].first, 0)
 	for k, r := range runs[1:] {
 		b = appendVarint(b, runs[k].first-r.last-2, 0)

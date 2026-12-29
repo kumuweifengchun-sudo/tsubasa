@@ -353,21 +353,46 @@ func (r *Responder) acceptHybrid(in *HybridInit, only int, replyLen int) (reply 
 		return reply, nil, key, pt, refused
 	}
 
-	ephS, ct, sess, err := r.hybrid(psk, in.X25519, in.KEMKey, version, init.caps)
-	if err != nil {
-		return nil, nil, 0, nil, err
-	}
+	path := pathOf(pt[8:])
+	var ephS, ct []byte
+	var sess *Session
 	var more []byte
-	if path := pathOf(pt[8:]); path != nil && path.Back {
-		more = []byte{fieldHere, 1, 1}
-		if r.Here != nil && !r.Here(key, path.SID) {
-			more[2] = 0
+	if path != nil {
+		// PathJoin / returning flow makes no new session: skip ML-KEM and vaes table setup.
+		ephS = make([]byte, pubSize)
+		ct = make([]byte, HybridKEMCipherSize)
+		if _, err := rand.Read(ephS); err != nil {
+			return nil, nil, 0, nil, err
 		}
-	} else if path == nil && r.Spare != nil && init.caps&CapElsewhere != 0 {
-		if sess.spare = r.Spare(); len(sess.spare) > 0 {
-			more = []byte{fieldSpare, byte(2 * len(sess.spare))}
-			for _, p := range sess.spare {
-				more = binary.BigEndian.AppendUint16(more, p)
+		if _, err := rand.Read(ct); err != nil {
+			return nil, nil, 0, nil, err
+		}
+		var sid uint32
+		for sid == 0 {
+			var sb [4]byte
+			if _, err := rand.Read(sb[:]); err != nil {
+				return nil, nil, 0, nil, err
+			}
+			sid = binary.BigEndian.Uint32(sb[:])
+		}
+		if path.Back {
+			more = []byte{fieldHere, 1, 1}
+			if r.Here != nil && !r.Here(key, path.SID) {
+				more[2] = 0
+			}
+		}
+		sess = &Session{id: sid, version: version, caps: r.caps & init.caps, peer: init.caps}
+	} else {
+		ephS, ct, sess, err = r.hybrid(psk, in.X25519, in.KEMKey, version, init.caps)
+		if err != nil {
+			return nil, nil, 0, nil, err
+		}
+		if r.Spare != nil && init.caps&CapElsewhere != 0 {
+			if sess.spare = r.Spare(); len(sess.spare) > 0 {
+				more = []byte{fieldSpare, byte(2 * len(sess.spare))}
+				for _, p := range sess.spare {
+					more = binary.BigEndian.AppendUint16(more, p)
+				}
 			}
 		}
 	}

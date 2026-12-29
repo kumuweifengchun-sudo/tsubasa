@@ -80,6 +80,10 @@ type Stream struct {
 	dgIn   [][]byte // datagrams arrived and unread (datagram.go)
 	dgHeld int      // their bytes
 	dgRead bool     // somebody has asked for one
+
+	onReady     func(read, write bool)
+	notifyRead  bool
+	notifyWrite bool
 }
 
 // newStream is called with the connection's mu held.
@@ -201,12 +205,124 @@ func (s *Stream) waitRead() error {
 	return nil
 }
 
+// SetOnReady registers an edge-triggered readiness callback used by non-blocking callers.
+// Pass nil to clear. The callback is invoked without holding s.mu.
+func (s *Stream) SetOnReady(fn func(read, write bool)) {
+	s.mu.Lock()
+	s.onReady = fn
+	s.mu.Unlock()
+}
+
+// notifyReadyLocked captures and clears pending edge-triggered notifications under s.mu.
+func (s *Stream) notifyReadyLocked(read, write bool) func() {
+	fn := s.onReady
+	if fn == nil {
+		return nil
+	}
+	r := read && s.notifyRead
+	w := write && s.notifyWrite
+	if !r && !w {
+		return nil
+	}
+	if r {
+		s.notifyRead = false
+	}
+	if w {
+		s.notifyWrite = false
+	}
+	return func() { fn(r, w) }
+}
+
+// TryRead reads queued in-order bytes without blocking.
+// Returns (0, false, nil) when no data is currently available (arms read readiness callback),
+// (0, true, nil) on clean EOF, or (0, false, err) on failure/reset/closed.
+func (s *Stream) TryRead(dst []byte) (int, bool, error) {
+	s.mu.Lock()
+	if s.readQ.len() > 0 {
+		n := s.readQ.read(dst)
+		if !s.resetRecv && !s.resetSent {
+			s.consumed += uint64(n)
+		}
+		due := s.tellDue()
+		s.mu.Unlock()
+		if due {
+			s.c.signal()
+		}
+		return n, false, nil
+	}
+	if s.c.halted.Load() {
+		s.mu.Unlock()
+		return 0, false, ErrHalted
+	}
+	if s.finRecv && s.recvNext >= s.recvFinOff {
+		s.mu.Unlock()
+		return 0, true, nil
+	}
+	if s.err != nil {
+		err := s.err
+		s.mu.Unlock()
+		return 0, false, err
+	}
+	if s.readClosed {
+		s.mu.Unlock()
+		return 0, false, net.ErrClosed
+	}
+	s.notifyRead = true
+	s.mu.Unlock()
+	return 0, false, nil
+}
+
+// TryWrite queues as many bytes as fit in sendQ without blocking.
+// Returns (0, nil) when sendQ is full (arms write readiness callback).
+func (s *Stream) TryWrite(src []byte) (int, error) {
+	if len(src) == 0 {
+		return 0, nil
+	}
+	s.mu.Lock()
+	if s.err != nil {
+		err := s.err
+		s.mu.Unlock()
+		return 0, err
+	}
+	if s.writeClosed {
+		s.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	avail := s.c.cfg.SendBuffer - s.sendQ.len()
+	if avail <= 0 && !s.c.halted.Load() {
+		s.notifyWrite = true
+		s.mu.Unlock()
+		return 0, nil
+	}
+	take := len(src)
+	if !s.c.halted.Load() && take > avail {
+		take = avail
+	}
+	had := s.sendQ.len()
+	s.sendQ.push(src[:take])
+	s.c.cfg.Carried.Add(uint64(take))
+	s.mu.Unlock()
+	if had == 0 {
+		s.c.signal()
+	}
+	return take, nil
+}
+
+// TryCloseWrite half-closes the write side immediately without blocking.
+func (s *Stream) TryCloseWrite() error {
+	return s.CloseWrite()
+}
+
 // CloseWrite sends FIN after what has been written.
 func (s *Stream) CloseWrite() error {
 	s.mu.Lock()
 	s.writeClosed = true
 	s.cond.Broadcast()
+	notify := s.notifyReadyLocked(false, true)
 	s.mu.Unlock()
+	if notify != nil {
+		notify()
+	}
 	s.c.signal()
 	return nil
 }
@@ -222,7 +338,11 @@ func (s *Stream) Close() error {
 	}
 	s.readQ.reset()
 	s.cond.Broadcast()
+	notify := s.notifyReadyLocked(true, true)
 	s.mu.Unlock()
+	if notify != nil {
+		notify()
+	}
 	s.c.signal()
 	return nil
 }
@@ -237,7 +357,11 @@ func (s *Stream) Reset(code byte) {
 		s.err = ErrReset
 	}
 	s.cond.Broadcast()
+	notify := s.notifyReadyLocked(true, true)
 	s.mu.Unlock()
+	if notify != nil {
+		notify()
+	}
 	s.c.signal()
 }
 
@@ -252,7 +376,11 @@ func (s *Stream) Cut() {
 		s.err = ErrReset
 	}
 	s.cond.Broadcast()
+	notify := s.notifyReadyLocked(true, true)
 	s.mu.Unlock()
+	if notify != nil {
+		notify()
+	}
 	s.c.signal()
 }
 
@@ -262,7 +390,11 @@ func (s *Stream) fail(err error) {
 		s.err = err
 	}
 	s.cond.Broadcast()
+	notify := s.notifyReadyLocked(true, true)
 	s.mu.Unlock()
+	if notify != nil {
+		notify()
+	}
 }
 
 // SetReadDeadline makes Read give up at t (zero: never).

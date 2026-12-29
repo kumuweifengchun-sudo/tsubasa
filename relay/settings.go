@@ -24,7 +24,7 @@ type settings struct {
 
 // newClient is a client of servers, which are its own to keep.
 func newClient(app PacketIO, servers []*net.UDPAddr, cfg Config, keepalive time.Duration) *Client {
-	c := &Client{app: app, servers: servers, silence: make(chan *link.Link, 1)}
+	c := &Client{app: app, servers: servers, silence: make(chan *link.Link, 1), networkChanged: make(chan struct{}, 1)}
 	c.set.Store(&settings{Config: cfg, keepalive: keepalive, obf: cfg.newObf()})
 	return c
 }

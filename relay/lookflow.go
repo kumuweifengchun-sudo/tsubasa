@@ -43,7 +43,8 @@ type lookConn struct {
 
 // hello is the look's handshake for a new session, or for a further path of one, and its flight.
 func (c Config) hello(path *crypto.PathJoin, returns bool) (*mimic.ClientHandshake, [][]byte, error) {
-	tmpl, err := mimic.ChromeQUIC()
+	prof := mimic.ProfileFor(c.Hello)
+	tmpl, err := prof.Template()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -54,7 +55,7 @@ func (c Config) hello(path *crypto.PathJoin, returns bool) (*mimic.ClientHandsha
 	rng := mrand.New(mrand.NewPCG(mrand.Uint64(), mrand.Uint64()))
 	c.site = c.siteName()
 	c.Sites.went(c.to, c.site)
-	return tmpl.Open(mimic.Opening{PSK: c.PSK, ServerName: c.site, QUICParams: mimic.ChromeTransportParams(rng), Shape: mimic.DefaultShape,
+	return tmpl.Open(mimic.Opening{PSK: c.PSK, ServerName: c.site, QUICParams: prof.Params(rng), Shape: prof.Shape,
 		Rand: rng, Caps: caps, Path: path, Returns: returns, OneKey: c.oneKey})
 }
 

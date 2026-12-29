@@ -3,6 +3,8 @@
 package faketcp
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"net/netip"
 	"sync"
 )
@@ -51,10 +53,14 @@ type Endpoint struct {
 // NewEndpoint is a client's connection before it has begun. isn is its initial sequence
 // number (the caller supplies a random one; tests pass a fixed value).
 func NewEndpoint(localIP netip.Addr, localPort uint16, remoteIP netip.Addr, remotePort uint16, isn uint32) *Endpoint {
+	var rb [6]byte
+	_, _ = rand.Read(rb[:])
+	ipID := binary.BigEndian.Uint16(rb[0:2])
+	label := (binary.BigEndian.Uint32(rb[2:6]) & 0x000fffff) | 1
 	e := &Endpoint{
 		localIP: localIP, localPort: localPort, remoteIP: remoteIP, remotePort: remotePort,
 		synSeq: isn, sndSeq: isn, own: dialerScale, hops: dialerTTL,
-		theirs: -1, ipID: uint16(isn>>16) ^ uint16(isn), label: isn*2654435769>>12 | 1,
+		theirs: -1, ipID: ipID, label: label,
 		mss: mssTo(remoteIP), most: mssTo(remoteIP),
 	}
 	if localIP.Is6() {

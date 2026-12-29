@@ -130,14 +130,22 @@ func (e *Estimator) Offer(waiting int, now time.Time) (limited bool) {
 		if held || queued || r.minRTT == 0 {
 			e.limitedUntil = 0
 		} else {
-			e.limitedUntil = max(e.limitedUntil, e.last.Bytes+inflight+1)
+			e.limitedUntil = max(e.limitedUntil, e.sum+1)
 		}
 		return e.limitedUntil > 0
 	}
 	r.crCheck(now, waiting)
-	if bw := r.bw.get(); (bw > 0 && inflight+uint64(waiting) < uint64(r.bdp()+r.unheard())) ||
+	bw := r.bw.get()
+	if (bw > 0 && inflight+uint64(waiting) < uint64(r.bdp()+r.unheard())) ||
 		(bw == 0 && waiting < r.mss && int(inflight) < r.cwnd()) {
-		e.limitedUntil = max(e.limitedUntil, e.last.Bytes+inflight+uint64(waiting)+1)
+		queued := r.minRTT > 0 && e.queue > time.Duration(float64(r.minRTT)*(startupQueueRTT-1))+2*time.Millisecond
+		if !queued {
+			e.limitedUntil = max(e.limitedUntil, e.sum+uint64(waiting)+1)
+		} else {
+			e.limitedUntil = 0
+		}
+	} else {
+		e.limitedUntil = 0
 	}
 	return e.limitedUntil > 0
 }
@@ -208,7 +216,7 @@ func (e *Estimator) Reach(now time.Time) {
 func (e *Estimator) Dry() {
 	e.mu.Lock()
 	e.changes.Add(1)
-	e.limitedUntil = e.last.Bytes + (e.sum - e.ackSum) + 1
+	e.limitedUntil = e.sum + 1
 	e.mu.Unlock()
 }
 

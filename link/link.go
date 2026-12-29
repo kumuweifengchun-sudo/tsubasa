@@ -1726,8 +1726,6 @@ type arrival struct {
 }
 
 func (l *Link) decode(room []Event, wire []byte, now time.Time, in bool) ([]Event, arrival, error) {
-	l.decodeMu.Lock()
-	defer l.decodeMu.Unlock()
 	open := (*crypto.Session).OpenPacket
 	if in {
 		open = (*crypto.Session).OpenPacketIn
@@ -1740,6 +1738,8 @@ func (l *Link) decode(room []Event, wire []byte, now time.Time, in bool) ([]Even
 	if in && frame.TypeOf(pl) != frame.TypeStream {
 		pl = append([]byte(nil), pl...) // what is made of any other frame may be kept
 	}
+	l.decodeMu.Lock()
+	defer l.decodeMu.Unlock()
 	return l.opened(room, pl, opened, wire, now)
 }
 
@@ -1779,7 +1779,11 @@ func (l *Link) opened(room []Event, pl []byte, packet crypto.Packet, wire []byte
 			}
 			return nil, pk, nil
 		}
+		wasConfirmed := l.pq.confirmed.Load()
 		l.pq.confirm()
+		if !wasConfirmed && l.pq.confirmed.Load() {
+			l.sess.DiscardInitialKeys()
+		}
 	}
 	if l.unheard.Load() && l.unheard.CompareAndSwap(true, false) {
 		l.trip(now)

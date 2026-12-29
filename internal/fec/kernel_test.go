@@ -14,15 +14,6 @@ import (
 	"unsafe"
 )
 
-// product is the field's product by logarithms: what the table and the
-// kernels are checked against, and neither of them.
-func product(c, x byte) byte {
-	if c == 0 || x == 0 {
-		return 0
-	}
-	return gfExp[int(gfLog[c])+int(gfLog[x])]
-}
-
 func TestTheTableHoldsTheFieldsProducts(t *testing.T) {
 	// The field itself, by the long way: shift and add, reduced by 0x11D.
 	slow := func(a, b byte) byte {
@@ -162,26 +153,6 @@ func TestEveryKernelMultipliesAsTheFieldDoes(t *testing.T) {
 			if !found {
 				t.Errorf("kernel %q was to be checked and was not run (checked: %v; not run: %v)", name, ran, notRun)
 			}
-		}
-	}
-}
-
-// with runs f with each kernel in use in turn, and with none.
-func with(t *testing.T, f func(name string)) {
-	t.Helper()
-	old := best
-	defer func() { best = old }()
-	best = nil
-	f("table")
-	for _, k := range kernels {
-		if !k.usable {
-			continue
-		}
-		best = &k
-		f(k.name)
-		if k.many != nil { // that as well where it does not pay
-			k.from = 0
-			f(k.name + " for any number")
 		}
 	}
 }
@@ -649,7 +620,7 @@ func TestSumsHoldOnManyGoroutines(t *testing.T) {
 // BenchmarkBlockRepairs is a stripe's repairs as many at once as the kernel
 // makes them, and one, with each kernel: the halves of 256 packets of 1200
 // bytes, and 64 and 256 sources of 1398.
-func BenchmarkBlockRepairs(b *testing.B) {
+func BenchmarkKernelBlockRepairs(b *testing.B) {
 	old := best
 	defer func() { best = old }()
 	for i := range kernels {

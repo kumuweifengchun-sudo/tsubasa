@@ -40,9 +40,19 @@ const (
 	freeSpare           = 64
 )
 
-// SparePorts draws the free ports for a run of a server (Config.Spare).
+var preferredHTTPSPorts = []uint16{8443, 2053, 2083, 2087, 2096, 4443}
+
+// SparePorts draws the free ports for a run of a server (Config.Spare), preferring standard HTTPS/QUIC alt ports.
 func SparePorts() (ports []uint16) {
+	for _, p := range preferredHTTPSPorts {
+		if vacant(int(p)) && !slices.Contains(ports, p) {
+			ports = append(ports, p)
+		}
+	}
 	for range freeSpare {
+		if len(ports) >= freeSpare {
+			break
+		}
 		if p := vacantPort(); p != 0 && !slices.Contains(ports, p) {
 			ports = append(ports, p)
 		}

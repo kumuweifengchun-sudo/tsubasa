@@ -121,11 +121,13 @@ func NewAcceptor(srv *Server, now func() time.Time) *Acceptor {
 func (a *Acceptor) Offer(from netip.AddrPort, d []byte, only int) Offered {
 	now := a.now()
 	if dcid, _, ok := longHeaderCIDs(d); ok && len(dcid) == connIDLen {
+		var idKey [connIDLen]byte
+		copy(idKey[:], dcid)
 		a.mu.Lock()
-		at, mine := a.issued[[connIDLen]byte(dcid)]
+		at, mine := a.issued[idKey]
 		a.mu.Unlock()
 		if mine && now.Sub(at) <= acceptorRemember {
-			return Offered{Verdict: FlightRepeat} // a client of ours finishing its handshake: nothing to send
+			return Offered{Verdict: FlightRepeat}
 		}
 	}
 	key := flightKey{from: from}

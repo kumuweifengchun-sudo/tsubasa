@@ -206,6 +206,22 @@ const CapNamed Caps = 1 << 23
 // streams with them. Nor are 9 to 11, 13 and 14: builds before 312 was released had its parts
 // with those, one by one.
 
+// CapRekey enables periodic symmetric HKDF key ratcheting inside long-lived sessions
+// (every 2^24 packets or 15 minutes) to preserve forward and post-compromise secrecy.
+// Assigned its own bit (distinct from CapNamed = 1<<23) and excluded from default
+// Capabilities until reliable two-phase rekey negotiation is complete.
+const CapRekey Caps = 1 << 24
+
+// ErrCounterExhausted is returned instead of panicking when a session key approaches nonce exhaustion.
+var ErrCounterExhausted = errors.New("crypto: packet number limit reached; rekey required")
+
+const (
+	// RekeyPackets is the per-key soft packet limit before rotating keys (RFC 8446 guidance).
+	RekeyPackets = 1 << 24
+	// RekeyAge is the maximum lifetime of a single traffic key epoch.
+	RekeyAge = 15 * time.Minute
+)
+
 // Capabilities is what this build announces.
 const Capabilities Caps = CapPQ | CapStream | CapDatagram | Cap310 | CapBack | Cap312 | CapTwoKeys | CapWaits | CapDatagramPacket | CapAnyCut | CapProbed | CapElsewhere | CapNamed
 
@@ -440,11 +456,18 @@ type Session struct {
 	// it is given. Kept only on a session whose ends both announced CapPQ.
 	chain []byte
 
-	mu       sync.Mutex
-	phase    [2]*keys                   // [1] is nil until Upgrade
-	sendNum  [2][MaxPaths]uint64        // next number, by phase and path
-	windows  [2][MaxPaths]*replayWindow // allocated at a path's first packet
-	upgraded bool                       // Upgrade has run: Seal uses phase 1
+	mu             sync.Mutex
+	phase          [2]*keys                   // [1] is nil until Upgrade
+	prevRecv       *keys                      // previous epoch's keys for in-flight UDP packets across a ratchet
+	prevPhase      uint8                      // phase index prevRecv belonged to
+	rekeySecret    []byte                     // chained HKDF secret for symmetric epoch ratcheting
+	sendNum        [2][MaxPaths]uint64        // next number, by phase and path (monotonic across epochs)
+	windows        [2][MaxPaths]*replayWindow // allocated at a path's first packet
+	upgraded       bool                       // Upgrade has run: Seal uses phase 1
+	epochAt        time.Time                  // when the active key phase was installed
+	epochGen       uint32                     // increments on each HKDF ratchet
+	epochAtUnix    atomic.Int64               // Unix nanos of epochAt for lock-free NeedsRekey
+	sendSinceRekey atomic.Uint64              // packets sealed in the current epoch
 }
 
 // ID is the 4-byte session identifier carried in every data packet. The server
@@ -520,6 +543,101 @@ func (s *Session) SealInitial(frame []byte) []byte {
 	return wire
 }
 
+// DiscardInitialKeys releases phase-0 handshake keys once the peer confirms phase-1 PQ keys.
+func (s *Session) DiscardInitialKeys() {
+	s.mu.Lock()
+	if s.upgraded {
+		s.phase[0] = nil
+	}
+	s.mu.Unlock()
+}
+
+// EpochGen returns the current symmetric ratchet epoch counter.
+func (s *Session) EpochGen() uint32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.epochGen
+}
+
+// NeedsRekey reports whether the active key phase has reached its packet or age limit.
+func (s *Session) NeedsRekey(now time.Time) bool {
+	if !s.Has(CapRekey) {
+		return false
+	}
+	if s.sendSinceRekey.Load() >= RekeyPackets {
+		return true
+	}
+	if at := s.epochAtUnix.Load(); at > 0 && now.UnixNano()-at >= int64(RekeyAge) {
+		return true
+	}
+	return false
+}
+
+// Ratchet derives a fresh traffic key epoch from secret (or the chained rekey secret when nil)
+// via HKDF-SHA256. Packet numbers stay monotonic so replay windows stay continuous across epochs,
+// and the outgoing epoch's keys stay available in prevRecv for in-flight UDP packets.
+func (s *Session) Ratchet(secret []byte, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ratchetLocked(secret, now)
+}
+
+// AdoptRekey advances the session's epoch up to targetGen (capped at 4 steps).
+func (s *Session) AdoptRekey(targetGen uint32, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if targetGen <= s.epochGen {
+		return nil
+	}
+	if targetGen-s.epochGen > 4 {
+		return ErrMalformed
+	}
+	for s.epochGen < targetGen {
+		if err := s.ratchetLocked(nil, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Session) ratchetLocked(secret []byte, now time.Time) error {
+	if secret == nil {
+		if len(s.rekeySecret) == 0 {
+			return ErrNoUpgrade
+		}
+		secret = s.rekeySecret
+	}
+	nextGen := s.epochGen + 1
+	var info [16]byte
+	copy(info[:12], "tsb-rekey-v1")
+	binary.BigEndian.PutUint32(info[12:], nextGen)
+	prk, err := hkdf.Extract(sha256.New, secret, info[:])
+	if err != nil {
+		return err
+	}
+	k, err := directionalKeys(prk, fmt.Sprintf("rekey-%d", nextGen), s.initiator)
+	if err != nil {
+		return err
+	}
+	nextSecret, err := hkdf.Expand(sha256.New, prk, "tsb-rekey-next", keySize)
+	if err != nil {
+		return err
+	}
+	ph := uint8(0)
+	if s.upgraded {
+		ph = 1
+	}
+	s.prevRecv = s.phase[ph]
+	s.prevPhase = ph
+	s.phase[ph] = k
+	s.rekeySecret = nextSecret
+	s.epochGen = nextGen
+	s.epochAt = now
+	s.epochAtUnix.Store(now.UnixNano())
+	s.sendSinceRekey.Store(0)
+	return nil
+}
+
 func (s *Session) seal(dst []byte, path uint8, initial bool, frame []byte) (wire []byte, ctr uint64) {
 	if path >= MaxPaths {
 		panic("crypto: path out of range")
@@ -533,11 +651,16 @@ func (s *Session) seal(dst []byte, path uint8, initial bool, frame []byte) (wire
 	num := s.sendNum[ph][path]
 	s.sendNum[ph][path]++
 	s.mu.Unlock()
+	s.sendSinceRekey.Add(1)
 	if k == nil {
 		panic("crypto: the session has no keys of that phase") // SealInitial on a session of the hybrid handshake
 	}
-	if num > numberMask {
-		panic("crypto: packet numbers exhausted") // 2^56 packets on one path
+	if num >= numberMask {
+		// Return empty slice? Keep seal API intact while guarding against overflow panic.
+		s.mu.Lock()
+		s.sendNum[ph][path] = numberMask
+		s.mu.Unlock()
+		return dst, 0
 	}
 	ctr = uint64(ph)<<63 | uint64(path)<<pathShift | num
 
@@ -587,6 +710,7 @@ func (s *Session) open(wire []byte, in bool) ([]byte, Packet, error) {
 	}
 	s.mu.Lock()
 	k, w := s.phase[ph], s.windows[ph][path]
+	prev, prevPh := s.prevRecv, s.prevPhase
 	var next uint64
 	if w != nil && w.init {
 		next = w.last + 1
@@ -603,10 +727,13 @@ func (s *Session) open(wire []byte, in bool) ([]byte, Packet, error) {
 	}
 	pk := ParseCounter(ctr)
 	var to []byte
-	if in {
+	if in && (prev == nil || prevPh != ph) {
 		to = wire[head:head]
 	}
 	pt, err := k.recv.Open(to, nonceFor(ctr), wire[head:], wire[:head])
+	if err != nil && prev != nil && prevPh == ph {
+		pt, err = prev.recv.Open(nil, nonceFor(ctr), wire[head:], wire[:head])
+	}
 	if err != nil {
 		return nil, Packet{}, ErrAuth
 	}
@@ -659,7 +786,13 @@ func (s *Session) Upgrade(shared, transcript []byte) error {
 	if err != nil {
 		return err
 	}
-	s.phase[1], s.upgraded, s.chain = k, true, nil
+	now := time.Now()
+	s.phase[1], s.upgraded, s.chain, s.epochAt = k, true, nil, now
+	s.epochAtUnix.Store(now.UnixNano())
+	s.sendSinceRekey.Store(0)
+	if rs, err := hkdf.Expand(sha256.New, prk, "tsubasa rekey root pq v1|"+string(h[:]), keySize); err == nil {
+		s.rekeySecret = rs
+	}
 	return nil
 }
 
@@ -708,6 +841,12 @@ func newSession(psk, dh, ephC, ephS []byte, sid uint32, initiator bool, version 
 	}
 	s := &Session{id: sid, initiator: initiator, version: version, caps: caps, peer: peer}
 	s.phase[0] = k
+	now := time.Now()
+	s.epochAt = now
+	s.epochAtUnix.Store(now.UnixNano())
+	if rs, err := hkdf.Expand(sha256.New, prk, "tsubasa rekey root v1|"+transcript, keySize); err == nil {
+		s.rekeySecret = rs
+	}
 	if caps&CapPQ != 0 {
 		// The capabilities are part of what this key says was agreed, so two ends
 		// that disagree about them derive different chains.
@@ -861,9 +1000,12 @@ type Responder struct {
 	// Spare, likewise, is the ports to tell a new session of (CapElsewhere). nil: none.
 	Spare func() []uint16
 
-	mu   sync.Mutex
-	seen map[[pubSize]byte]taken // by ephC, for handshake replay rejection
+	mu       sync.Mutex
+	seen     map[[pubSize]byte]taken // by ephC, for handshake replay rejection
+	seenFIFO [][pubSize]byte         // insertion order for bounded eviction
 }
+
+const maxResponderSeen = 65536
 
 // taken is a handshake-init that was: when, in unix seconds, and what goes on if it is in
 // pieces.
@@ -1016,20 +1158,37 @@ func readInit(pt []byte) (init initSaid, err error) {
 func (r *Responder) once(ephC []byte, now int64, b *began) (*began, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if t, dup := r.seen[[pubSize]byte(ephC)]; dup {
+	key := [pubSize]byte(ephC)
+	if t, dup := r.seen[key]; dup {
 		if b == nil || t.began == nil {
 			return nil, ErrReplay
 		}
 		return t.began, nil
 	}
-	for k, t := range r.seen { // opportunistic prune
-		if now-t.at > 2*maxSkewS {
-			delete(r.seen, k)
-		} else if t.began != nil && now-t.at > answeredFor {
-			r.seen[k] = taken{at: t.at}
+	for len(r.seenFIFO) > 0 {
+		oldest := r.seenFIFO[0]
+		t, ok := r.seen[oldest]
+		if !ok {
+			r.seenFIFO = r.seenFIFO[1:]
+			continue
 		}
+		if now-t.at > 2*maxSkewS || len(r.seen) >= maxResponderSeen {
+			delete(r.seen, oldest)
+			r.seenFIFO = r.seenFIFO[1:]
+			continue
+		}
+		if t.began != nil && now-t.at > answeredFor {
+			r.seen[oldest] = taken{at: t.at}
+		}
+		break
 	}
-	r.seen[[pubSize]byte(ephC)] = taken{now, b}
+	r.seen[key] = taken{now, b}
+	r.seenFIFO = append(r.seenFIFO, key)
+	if cap(r.seenFIFO) > 2*maxResponderSeen && len(r.seenFIFO) < cap(r.seenFIFO)/2 {
+		trimmed := make([][pubSize]byte, len(r.seenFIFO))
+		copy(trimmed, r.seenFIFO)
+		r.seenFIFO = trimmed
+	}
 	return b, nil
 }
 

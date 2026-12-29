@@ -106,3 +106,37 @@ func TestRelayEchoEndToEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestNetworkChangeRenewsSession(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := Config{PSK: crypto.DerivePSK("change networks"), Win: sizing.Window{Lo: 312, Hi: 532}, MaxWire: 1452, Policy: sizing.Auto, Idle: 30 * time.Second}
+	srv, local := udpListen(t), udpListen(t)
+	defer srv.Close()
+	defer local.Close()
+	go NewServer(srv, startEcho(ctx, t), cfg).Run(ctx)
+	cli := NewClient(local, srv.LocalAddr().(*net.UDPAddr), cfg, 0)
+	if err := cli.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old := cli.currentLink()
+	cli.NotifyNetworkChange()
+	until := time.Now().Add(4 * time.Second)
+	for cli.currentLink() == old || cli.currentLink() == nil {
+		if time.Now().After(until) {
+			t.Fatal("still using the original session after network change")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	app := udpListen(t)
+	defer app.Close()
+	msg := []byte("after change")
+	if _, err := app.WriteToUDP(msg, local.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+	_ = app.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 128)
+	if n, _, err := app.ReadFromUDP(buf); err != nil || !bytes.Equal(buf[:n], msg) {
+		t.Fatalf("echo: %q %v", buf[:n], err)
+	}
+}

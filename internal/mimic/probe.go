@@ -376,6 +376,18 @@ func (r *ProbeRelay) flowLocked(from, site netip.AddrPort) (*probeFlow, error) {
 		r.sweepLocked()
 	}
 	if len(r.flows) >= r.cfg.MaxFlows {
+		var oldestAddr netip.AddrPort
+		var oldest *probeFlow
+		for addr, fl := range r.flows {
+			if !fl.validated && (oldest == nil || fl.last.Before(oldest.last)) {
+				oldestAddr, oldest = addr, fl
+			}
+		}
+		if oldest != nil {
+			r.endLocked(oldestAddr, oldest)
+		}
+	}
+	if len(r.flows) >= r.cfg.MaxFlows {
 		r.stats.Refused++
 		return nil, ErrTooManyProbes
 	}

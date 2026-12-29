@@ -45,12 +45,49 @@ func (lk *serverLook) visit(known context.Context, from netip.AddrPort, give fak
 		return
 	}
 	at := lk.siteFor("", from.Addr())
-	if !at.IsValid() {
+	if !at.IsValid() && !lk.several() {
 		return // no site that anybody could know of
+	}
+	if lk.several() {
+		select {
+		case <-known.Done():
+		case <-lk.ctx.Done():
+			return
+		}
+		c, done, ok := give()
+		if !ok {
+			return
+		}
+		defer done()
+		defer context.AfterFunc(lk.ctx, func() { _ = c.Close() })()
+		said, name := opening(c)
+		target := lk.siteFor(name, from.Addr())
+		if !target.IsValid() {
+			_ = c.Close()
+			return
+		}
+		site, err := dialSite(lk.ctx, target)
+		if err != nil {
+			_ = c.Close()
+			return
+		}
+		defer context.AfterFunc(lk.ctx, func() { _ = site.Close() })()
+		if len(said) > 0 {
+			if _, err := site.Write(said); err != nil {
+				_ = c.Close()
+				return
+			}
+		}
+		ferry.Join(c, site)
+		return
 	}
 	site, err := dialSite(lk.ctx, at)
 	if err != nil {
-		<-known.Done()
+		select {
+		case <-known.Done():
+		case <-lk.ctx.Done():
+			return
+		}
 	} else {
 		over := context.AfterFunc(lk.ctx, func() { _ = site.Close() })
 		defer over()
@@ -58,7 +95,6 @@ func (lk *serverLook) visit(known context.Context, from netip.AddrPort, give fak
 		ferry.Wait(site) // until it ends the connection, or that is known
 		seen()
 	}
-	shown := known.Err() != nil // or the site has had enough of him
 	c, done, ok := give()
 	if !ok { // a client's, or over
 		if err == nil {
@@ -68,18 +104,6 @@ func (lk *serverLook) visit(known context.Context, from netip.AddrPort, give fak
 	}
 	defer done()
 	defer context.AfterFunc(lk.ctx, func() { _ = c.Close() })()
-	if err == nil && shown && lk.several() {
-		said, name := opening(c)
-		if other := lk.siteFor(name, from.Addr()); other.IsValid() && other != at {
-			_ = site.Close()
-			if site, err = dialSite(lk.ctx, other); err == nil {
-				defer context.AfterFunc(lk.ctx, func() { _ = site.Close() })()
-			}
-		}
-		if err == nil {
-			_, _ = site.Write(said)
-		}
-	}
 	if err != nil {
 		_ = c.Close()
 		return

@@ -24,6 +24,8 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+
+	"github.com/AFK-in-RL/tsubasa/internal/publictarget"
 )
 
 const (
@@ -36,7 +38,7 @@ type Node struct {
 	Name       string `json:"name"`
 	Server     string `json:"server"` // host:port
 	Password   string `json:"password"`
-	Transport  string `json:"transport"`   // "udp" (default), "faketcp", or "faketcp-auto"
+	Transport  string `json:"transport"`   // "udp" (default), "tcp", "faketcp", or "faketcp-auto"
 	Obfs       bool   `json:"obfs"`        // outer obfuscation on
 	ObfsPrefix string `json:"obfs_prefix"` // "tls": it is on; "none": off
 	SNI        string `json:"sni"`         // the server name the look asks for; "": the client chooses
@@ -56,6 +58,8 @@ type Node struct {
 	// configuration's tun-addr is (10.9.0.5/24), for a server that binds each
 	// client to its own.
 	IP string `json:"ip,omitempty"`
+	// Pub is optional public context mixed into the PSK, not proof of server identity.
+	Pub string `json:"pub,omitempty"`
 }
 
 // ParseURI parses one tsubasa:// share-link. Its errors do not quote the link, which has the
@@ -91,6 +95,7 @@ func ParseURI(s string) (Node, error) {
 		Via:        q.Get("via"),
 		IP:         q.Get("ip"),
 		Also:       q.Get("also"),
+		Pub:        q.Get("pub"),
 	}
 	if u.User != nil {
 		n.Password = u.User.Username()
@@ -115,16 +120,22 @@ func ParseURI(s string) (Node, error) {
 	if n.Transport == "" {
 		n.Transport = "udp"
 	}
-	if n.Transport == "tcp" { // the TCP channel of releases before 312: the same server over UDP
-		if n.Transport = "udp"; n.Look == "tls" {
+	// Releases before 312 advertised the retired channel using TLS look or
+	// the TLS prefix. Current TCP links use neither legacy marker.
+	if n.Transport == "tcp" && (n.Look == "tls" || n.ObfsPrefix == "tls" && n.SNI != "") {
+		n.Transport = "udp"
+		if n.Look == "tls" {
 			n.Look = "quic"
 		}
 	}
-	if n.Look == "" {
-		n.SNI = "" // that channel's
+	if n.Transport == "auto" {
+		n.Transport = "faketcp-auto"
+	}
+	if n.Look == "" && n.Transport != "tcp" {
+		n.SNI = ""
 	}
 	switch n.Transport {
-	case "udp", "faketcp", "faketcp-auto":
+	case "udp", "tcp", "faketcp", "faketcp-auto":
 	default:
 		return Node{}, fmt.Errorf("subscribe: bad transport %q", n.Transport)
 	}
@@ -137,11 +148,14 @@ func ParseURI(s string) (Node, error) {
 		}
 	}
 	switch n.ObfsPrefix {
-	case "", "none", "tls":
+	case "", "none", "tls", "on", "true", "1":
 	default:
 		return Node{}, fmt.Errorf("subscribe: bad obfs %q", n.ObfsPrefix)
 	}
 	n.Obfs = n.ObfsPrefix != "" && n.ObfsPrefix != "none"
+	if n.ObfsPrefix == "on" || n.ObfsPrefix == "true" || n.ObfsPrefix == "1" {
+		n.ObfsPrefix = ""
+	}
 	switch n.Look {
 	case "":
 	case "quic", "tls":
@@ -190,10 +204,13 @@ func (n Node) URI() string {
 	}
 	if n.Obfs {
 		p := n.ObfsPrefix
-		if p == "" {
-			p = "tls"
+		if p == "" || (n.Transport == "tcp" && p == "tls" && n.SNI != "") {
+			p = "on"
 		}
 		q.Set("obfs", p)
+	}
+	if n.Pub != "" {
+		q.Set("pub", n.Pub)
 	}
 	if n.SNI != "" {
 		q.Set("sni", n.SNI)
@@ -278,7 +295,6 @@ func safeFetchClient() *http.Client {
 	if fetchHTTPClient != nil {
 		return fetchHTTPClient
 	}
-	cgnat := netip.MustParsePrefix("100.64.0.0/10")
 	dialer := &net.Dialer{
 		Timeout: 10 * time.Second,
 		Control: func(_, address string, _ syscall.RawConn) error {
@@ -287,7 +303,7 @@ func safeFetchClient() *http.Client {
 				return err
 			}
 			a := ap.Addr().Unmap()
-			if a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsMulticast() || a.IsUnspecified() || cgnat.Contains(a) {
+			if !publictarget.Allowed(a) {
 				return fmt.Errorf("subscribe: refusing fetch to non-public address %v", a)
 			}
 			return nil

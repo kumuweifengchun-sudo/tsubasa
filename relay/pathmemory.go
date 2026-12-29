@@ -4,6 +4,7 @@ package relay
 
 import (
 	"net/netip"
+	"strings"
 	"time"
 
 	rstream "github.com/AFK-in-RL/tsubasa/internal/stream"
@@ -141,7 +142,7 @@ func (s *Server) keepPath(st *serverStreams) {
 	switch r := st.conn.Stats().Resume; r {
 	case "", "waiting", "jumped": // not decided
 	default:
-		if level := int(st.told.Swap(-1)); level >= 0 && r == "retreated" {
+		if level := int(st.told.Swap(-1)); level >= 0 && strings.HasPrefix(r, "retreated") {
 			s.forgetPath(st.key, st.from, level)
 		}
 	}

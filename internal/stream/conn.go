@@ -338,6 +338,9 @@ type Conn struct {
 	out          *batch       // packets built and waiting for SendBatch
 	aside        sender       // what sends them when there are many
 	parallel     bool         // there is another processor for it
+	rebuildIn    chan rebuildReq
+	rebuildOut   chan rebuildRes
+	rebuildOnce  sync.Once
 	spare        buffers      // of packets sent and packets that came
 	trimmed      time.Time    // when spare last was
 	rested       bool         // nothing has come since rest
@@ -1023,6 +1026,8 @@ func (c *Conn) run() {
 				in[next] = arrived{}
 				next++
 			}
+		case res := <-c.rebuildOut:
+			c.onRebuildDone(res, time.Now())
 		case <-c.wake:
 			c.turns[2]++
 		case <-c.pingReq:
@@ -1386,7 +1391,13 @@ func (c *Conn) peerStreamLocked(id uint64) (s *Stream, full bool) {
 func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
 	end := off + uint64(len(data))
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	var notify func()
+	defer func() {
+		s.mu.Unlock()
+		if notify != nil {
+			notify()
+		}
+	}()
 	if len(data) > 0 {
 		s.answer = 0
 	}
@@ -1451,6 +1462,7 @@ func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
 		}
 	}
 	s.cond.Broadcast()
+	notify = s.notifyReadyLocked(true, false)
 }
 
 // rtt is the path's round trip, or a usual one before it has been measured.
@@ -1583,6 +1595,14 @@ func (c *Conn) onTimers(now time.Time) {
 		}
 		c.probesDue = maxPTOProbes
 		c.lastEliciting = now
+		if c.ptoCount == 1 && len(c.lanes) > 1 {
+			for _, alt := range c.lanes {
+				if alt != c.main && alt.here && !alt.doubt {
+					c.main, c.lane = alt, alt
+					break
+				}
+			}
+		}
 	}
 	if !c.ackDue.IsZero() && !now.Before(c.ackDue) {
 		c.ackNow = true
@@ -1857,10 +1877,11 @@ func (c *Conn) sendAll(now time.Time) {
 		if !probe && !(cwndOK && (c.paceMaySend(now) || c.briefBorrows(now))) {
 			if l := c.another(first, mp, now); l != nil {
 				c.lane, c.behind = l, true
+				prevNext := c.nextSend
 				sent, _ := c.sendPacket(now, mp, true)
 				c.behind = false
 				if sent {
-					c.went(now)
+					c.went(now, prevNext)
 					now = now.Add(time.Since(now))
 					continue
 				}
@@ -1886,6 +1907,7 @@ func (c *Conn) sendAll(now time.Time) {
 			}
 			return // a report, or the pacing timer brings the loop back
 		}
+		prevNext := c.nextSend
 		sent, eliciting := c.sendPacket(now, mp, true)
 		if !sent {
 			if cwndOK && !c.hasUnsent() {
@@ -1914,15 +1936,17 @@ func (c *Conn) sendAll(now time.Time) {
 			}
 			return // a report went out alone: there was no data
 		}
-		c.went(now)
+		c.went(now, prevNext)
 		now = now.Add(time.Since(now)) // time.Now, but for the reading of the calendar
 	}
 }
 
-// went tells the path's account how long the pacing held back what has now gone.
-func (c *Conn) went(now time.Time) {
+// went tells the path's account only the scheduler overshoot past the previous nextSend.
+func (c *Conn) went(now, prevNext time.Time) {
 	if !c.heldAt.IsZero() {
-		c.path.Gap(now.Sub(c.heldAt))
+		if !prevNext.IsZero() && now.After(prevNext) {
+			c.path.Gap(now.Sub(prevNext))
+		}
 		c.heldAt = time.Time{}
 	}
 }
@@ -2259,7 +2283,11 @@ func (c *Conn) wakeWriters() {
 		s.mu.Lock()
 		s.fed = false
 		s.cond.Broadcast()
+		notify := s.notifyReadyLocked(false, true)
 		s.mu.Unlock()
+		if notify != nil {
+			notify()
+		}
 		c.fed[i] = nil
 	}
 	c.fed = c.fed[:0]
