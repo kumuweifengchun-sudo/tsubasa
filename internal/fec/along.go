@@ -91,9 +91,9 @@ func addSymbol(dst, p []byte, c byte) {
 // long as the longest. An empty one adds nothing.
 func combine(dst []byte, src [][]byte, coeffs []byte) {
 	var lens []int
-	if best != nil && best.group > 0 {
-		var rest bool
-		lens, rest = lengths(src, len(dst))
+	if best != nil && best.one && len(src) >= best.few {
+		seen, n, rest := lengths4(src, len(dst))
+		lens = seen[:n]
 		for _, l := range lens {
 			sumBy([][]byte{dst}, src, [][]byte{coeffs}, wide(l+symLenHdr), l)
 		}
@@ -190,7 +190,7 @@ func (s *Sent) Repair(last uint64, k int, share, reads float64) (_ uint16, coded
 // Forget lets go of the packets, if none has gone after t.
 func (s *Sent) Forget(t time.Time) {
 	if s.ring != nil && !s.ring[(s.next-1)%uint64(len(s.ring))].at.After(t) {
-		s.ring = nil
+		s.ring, s.src = nil, nil
 	}
 }
 
@@ -485,7 +485,7 @@ func (c *Came) found() (out [][]byte) {
 // these.
 func (c *Came) Forget() {
 	if len(c.lack) == 0 {
-		c.ring = nil
+		c.ring, c.src = nil, nil
 	}
 }
 

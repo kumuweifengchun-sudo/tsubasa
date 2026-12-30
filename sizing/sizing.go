@@ -99,47 +99,19 @@ func (p Params) Validate() error {
 	return nil
 }
 
-// Plan returns the datagrams needed to carry app bytes of application payload.
-// Every returned chunk is guaranteed to produce a wire length that is both
+// Plan returns the datagrams needed to carry app bytes of application payload, in into
+// if that has the room. Every one of them is guaranteed to produce a wire length that is both
 // <= MaxWire and outside the forbidden window (assuming Validate passes).
-func (p Params) Plan(app int) ([]Chunk, error) {
-	return p.PlanInto(app, nil)
-}
-
-// PlanSingle returns the PadTo plaintext length if app fits in a single
-// unfragmented DATA frame (zero allocations, used by stream packets).
-func (p Params) PlanSingle(app int) (padTo int, ok bool) {
-	if app < 0 {
-		return 0, false
-	}
-	plain := p.DataHdr + app
-	wire := p.Wire(plain)
-	if wire <= p.MaxWire && !p.inWin(wire) {
-		return plain, true
-	}
-	padTargetWire := p.Win.Hi + 1
-	if p.inWin(wire) && wire <= p.MaxWire && p.Policy != Split && p.Win.active() && padTargetWire <= p.MaxWire {
-		padPlain := padTargetWire - p.Overhead
-		if padPlain < plain {
-			padPlain = plain
-		}
-		return padPlain, true
-	}
-	return 0, false
-}
-
-// PlanInto appends the datagrams needed to carry app bytes into dst[:0],
-// avoiding heap allocation when the caller provides stack backing storage.
-func (p Params) PlanInto(app int, dst []Chunk) ([]Chunk, error) {
+func (p Params) Plan(into []Chunk, app int) ([]Chunk, error) {
+	into = into[:0]
 	if app < 0 {
 		return nil, fmt.Errorf("sizing: negative app length %d", app)
 	}
-	dst = dst[:0]
 	// Candidate: a single DATA frame, no padding.
 	plain := p.DataHdr + app
 	wire := p.Wire(plain)
 	if wire <= p.MaxWire && !p.inWin(wire) {
-		return append(dst, Chunk{Off: 0, Len: app, Frag: false, PadTo: plain}), nil
+		return append(into, Chunk{Off: 0, Len: app, Frag: false, PadTo: plain}), nil
 	}
 
 	padTargetWire := p.Win.Hi + 1
@@ -149,7 +121,7 @@ func (p Params) PlanInto(app int, dst []Chunk) ([]Chunk, error) {
 	if p.inWin(wire) && wire <= p.MaxWire {
 		switch {
 		case p.Policy == Split:
-			return p.splitInto(app, dst)
+			return p.split(into, app)
 		case p.Policy == PadUp && !canPadUp:
 			return nil, fmt.Errorf("sizing: pad-up impossible, window [%d,%d] reaches MaxWire %d",
 				p.Win.Lo, p.Win.Hi, p.MaxWire)
@@ -158,21 +130,21 @@ func (p Params) PlanInto(app int, dst []Chunk) ([]Chunk, error) {
 			if padPlain < plain {
 				padPlain = plain
 			}
-			return append(dst, Chunk{Off: 0, Len: app, Frag: false, PadTo: padPlain}), nil
+			return append(into, Chunk{Off: 0, Len: app, Frag: false, PadTo: padPlain}), nil
 		default: // Auto, window reaches MTU -> must split down
-			return p.splitInto(app, dst)
+			return p.split(into, app)
 		}
 	}
 
 	// Otherwise the single frame is simply too big for the MTU: split.
-	return p.splitInto(app, dst)
+	return p.split(into, app)
 }
 
-// splitInto chops the app payload into FRAG chunks, each landing at a legal wire
-// size. When a greedy split would drop the last chunk inside the forbidden
-// window, it tries balanced chunk sizes first to clear the window with zero
-// padding and the same packet count.
-func (p Params) splitInto(app int, dst []Chunk) ([]Chunk, error) {
+// split chops the app payload into FRAG chunks, each landing at a legal wire
+// size. When the window sits below the MTU we pack chunks just under the MTU
+// (above the window, few packets); when the window reaches the MTU we keep
+// every chunk below the window instead.
+func (p Params) split(dst []Chunk, app int) ([]Chunk, error) {
 	var target int
 	switch {
 	case p.Win.active() && p.Win.Hi < p.MaxWire:

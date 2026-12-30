@@ -1,139 +1,72 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-//go:build windows
-
 package relay
 
 import (
 	"encoding/binary"
+	"errors"
 	"net"
-	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-const (
-	udpSendMsgSize = 2 // UDP_SEND_MSG_SIZE in ws2ipdef.h
-	udpGSOMaxSegs  = 64
-	udpGSOMaxBytes = 65000
-	udpGSOMinSize  = 1000
-)
+const udpSendMsgSize = 2 // UDP_SEND_MSG_SIZE
 
-type batchWriter struct {
-	conn    *net.UDPConn
-	noGSO   bool
-	refused error
-	long    int
-	set     *PortSet
-	per     []*batchWriter
+// system is UDP send segmentation offload (Windows 10 2004): a burst is one message of up to 64 kB, and
+// each beat of it, a datagram, as long as is said with it. Datagrams that are not joined go one at a time.
+type system struct {
+	c   *net.UDPConn
+	msg []byte
+	oob [unsafe.Sizeof(windows.WSACMSGHDR{}) + unsafe.Sizeof(uintptr(0))]byte
 }
 
-func newBatchWriter(w packetWire) *batchWriter {
-	switch w := w.(type) {
-	case *PortSet:
-		b := &batchWriter{set: w}
-		for _, c := range w.socks {
-			b.per = append(b.per, newBatchWriter(c))
-		}
-		return b
-	case *net.UDPConn:
-		return &batchWriter{conn: w}
+const joinsUnasked = false
+
+func systemOf(c *net.UDPConn) (s system, ok bool) {
+	if rc, err := c.SyscallConn(); err == nil {
+		_ = rc.Control(func(fd uintptr) {
+			_, err := windows.GetsockoptInt(windows.Handle(fd), windows.IPPROTO_UDP, udpSendMsgSize)
+			ok = err == nil
+		})
 	}
-	return nil
+	return system{c: c}, ok
 }
 
-func (b *batchWriter) write(bufs [][]byte, addrs []*net.UDPAddr, joined bool) error {
-	if b.set != nil {
-		for i := 0; i < len(bufs); {
-			j := i + 1
-			for j < len(bufs) && sameAddr(addrs[j], addrs[i]) {
-				j++
-			}
-			w := b.per[b.set.sockFor(addrs[i])]
-			if err := w.write(bufs[i:j], addrs[i:j], joined); err != nil {
-				return err
-			}
-			i = j
-		}
-		return nil
-	}
-	if b.conn == nil || len(bufs) == 0 {
-		return nil
-	}
+func (s *system) send(bufs [][]byte, addrs []*net.UDPAddr, joined bool) error {
+	var long error
 	for i := 0; i < len(bufs); {
 		j := i + 1
-		if !b.noGSO && len(bufs[i]) >= udpGSOMinSize {
-			size, total := len(bufs[i]), len(bufs[i])
-			for j < len(bufs) && j-i < udpGSOMaxSegs && sameAddr(addrs[j], addrs[i]) &&
-				len(bufs[j]) <= size && len(bufs[j]) >= udpGSOMinSize && total+len(bufs[j]) <= udpGSOMaxBytes {
-				total += len(bufs[j])
-				j++
-				if len(bufs[j-1]) < size {
-					break
-				}
-			}
+		if joined {
+			j = eopOf(bufs, addrs, i)
 		}
-		if j-i == 1 {
-			if _, err := b.conn.WriteToUDP(bufs[i], addrs[i]); err != nil {
+		msg, oob := bufs[i], []byte(nil)
+		if j-i > 1 {
+			s.msg = s.msg[:0]
+			for _, b := range bufs[i:j] {
+				s.msg = append(s.msg, b...)
+			}
+			h := (*windows.WSACMSGHDR)(unsafe.Pointer(&s.oob[0]))
+			at := unsafe.Sizeof(*h)
+			h.Len, h.Level, h.Type = at+4, windows.IPPROTO_UDP, udpSendMsgSize
+			binary.NativeEndian.PutUint32(s.oob[at:], uint32(len(bufs[i])))
+			msg, oob = s.msg, s.oob[:]
+		}
+		var to *net.UDPAddr
+		if addrs != nil {
+			to = addrs[i]
+		}
+		if _, _, err := s.c.WriteMsgUDP(msg, oob, to); err != nil {
+			if joined || !errors.Is(err, errTooLong) {
 				return err
 			}
-			i = j
-			continue
-		}
-		if err := b.sendCoalesced(bufs[i:j], addrs[i], len(bufs[i])); err != nil {
-			b.noGSO, b.refused = true, err
-			for k := i; k < j; k++ {
-				if _, werr := b.conn.WriteToUDP(bufs[k], addrs[k]); werr != nil {
-					return werr
-				}
-			}
+			long = err
 		}
 		i = j
 	}
-	return nil
+	return long
 }
 
-func (b *batchWriter) sendCoalesced(bufs [][]byte, addr *net.UDPAddr, segSize int) error {
-	var total int
-	for _, buf := range bufs {
-		total += len(buf)
-	}
-	payload := make([]byte, 0, total)
-	for _, buf := range bufs {
-		payload = append(payload, buf...)
-	}
-	var cmsgBuf [32]byte
-	hdr := (*windows.WSACMSGHDR)(unsafe.Pointer(&cmsgBuf[0]))
-	hdrSize := unsafe.Sizeof(*hdr)
-	cmsgDataOff := (hdrSize + 7) &^ 7
-	hdr.Len = cmsgDataOff + 4
-	hdr.Level = windows.IPPROTO_UDP
-	hdr.Type = udpSendMsgSize
-	binary.LittleEndian.PutUint32(cmsgBuf[cmsgDataOff:], uint32(segSize))
-	oob := cmsgBuf[:(hdr.Len+7)&^7]
-
-	_, _, err := b.conn.WriteMsgUDP(payload, oob, addr)
-	return err
+func gsoRefused(err error) bool {
+	return errors.Is(err, windows.WSAEINVAL) || errors.Is(err, windows.WSAEMSGSIZE) || errors.Is(err, windows.WSAEOPNOTSUPP) || errors.Is(err, windows.WSAENOPROTOOPT)
 }
-
-func (b *batchWriter) takeRefusal() error {
-	err := b.refused
-	b.refused = nil
-	return err
-}
-
-func (b *batchWriter) takeLong() int {
-	n := b.long
-	b.long = 0
-	return n
-}
-
-func sameAddr(a, b *net.UDPAddr) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return a == b || (a.Port == b.Port && a.IP.Equal(b.IP) && a.Zone == b.Zone)
-}
-
-var _ = syscall.IPPROTO_UDP

@@ -839,7 +839,7 @@ func TestWhereADoorIs(t *testing.T) {
 	}{
 		{"[::]:4000", []string{"203.0.113.7:500"}, []string{"203.0.113.7:500 seen", near, six}},
 		{"[::]:4000", []string{"203.0.113.7:500", "203.0.113.7:500"}, []string{"203.0.113.7:500 seen", near, six}},
-		{"[::]:4000", []string{"203.0.113.7:500", "203.0.113.7:501"}, []string{six}},
+		{"[::]:4000", []string{"203.0.113.7:500", "203.0.113.7:501"}, []string{"203.0.113.7:500 seen moves", near, six}},
 		{"[::]:4000", []string{"198.51.100.1:9", "203.0.113.7:500", "203.0.113.7:500"}, []string{"203.0.113.7:500 seen", near, six}},
 		{"[::]:4000", []string{"203.0.113.7:501", "203.0.113.7:501", "203.0.113.7:500", "203.0.113.7:500"}, []string{"203.0.113.7:500 seen", near, six}},
 		{"[::]:4000", []string{"203.0.113.7:500", "192.168.1.5:4000"}, []string{"203.0.113.7:500 seen", near, six}},
@@ -859,7 +859,7 @@ func TestWhereADoorIs(t *testing.T) {
 		x.reach(time.Now())
 		var got []string
 		for _, p := range x.place {
-			got = append(got, p.Addr.String()+map[bool]string{true: " seen"}[p.Seen]+map[bool]string{true: " near"}[p.Near])
+			got = append(got, p.Addr.String()+map[bool]string{true: " seen"}[p.Seen]+map[bool]string{true: " moves"}[p.Moves]+map[bool]string{true: " near"}[p.Near])
 		}
 		if !slices.Equal(got, c.want) {
 			t.Errorf("a door at %q, seen at %v: said to be at %v, want %v", c.at, c.seen, got, c.want)

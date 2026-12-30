@@ -8,6 +8,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 	"weak"
 
@@ -37,10 +38,12 @@ type Stream struct {
 	lately      uint64 // bytes sent, halved for each round trip since: the sending loop's own (Conn.ready)
 	answer      uint64 // bytes sent since the far end last said something on it, less what a sixteenth of the path takes meanwhile (Conn.waited)
 	unacked     uint64
+	pending     bool // counted in c.streamWork; protected by mu
 	writeClosed bool
 	finSent     bool
 	finAcked    bool
 	fed         bool // the turn under way took bytes from it (Conn.fed)
+	waits       bool // its writer waits for room
 	peerMax     uint64
 	peerTold    bool   // the peer has said how far this stream may go (fMaxData), not only where streams begin
 	heardAt     uint64 // sendNext when the peer last said it (sendLimit)
@@ -127,10 +130,11 @@ func (s *Stream) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for len(p) > 0 {
-		halted := s.c.halted.Load()
-		for s.err == nil && !s.writeClosed && s.sendQ.len() >= s.c.cfg.SendBuffer && !halted {
+		halted, room := s.c.halted.Load(), s.room()
+		for s.err == nil && !s.writeClosed && room <= 0 && !halted {
+			s.waits = true
 			s.cond.Wait()
-			halted = s.c.halted.Load()
+			halted, room = s.c.halted.Load(), s.room()
 		}
 		if s.err != nil {
 			return n, s.err
@@ -138,7 +142,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 		if s.writeClosed {
 			return n, net.ErrClosed
 		}
-		take := s.c.cfg.SendBuffer - s.sendQ.len()
+		take := room
 		if take > len(p) || halted { // all of it: whoever writes is to stop
 			take = len(p)
 		}
@@ -148,6 +152,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 		p = p[take:]
 		n += take
 		if had == 0 {
+			s.updatePending()
 			// The loop may be asleep for want of anything to send. With bytes
 			// waiting already it knows it has them, and its timer or what
 			// arrives brings it back.
@@ -155,6 +160,15 @@ func (s *Stream) Write(p []byte) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// room is how much more the stream may take now of its writer, who has backpressure from it:
+// while there is no memory nothing, until the far end has what was sent.
+func (s *Stream) room() int {
+	if s.c.noRoom.Load() && s.unacked > 0 {
+		return 0
+	}
+	return int(s.c.share.Load()) - s.sendQ.len()
 }
 
 // Read reads what has arrived in order; io.EOF once the peer's FIN is reached.
@@ -165,6 +179,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	n := s.readQ.read(p)
+	s.backLocked()
 	if !s.resetRecv && !s.resetSent { // a reset stream's was counted when it was reset
 		s.consumed += uint64(n)
 	}
@@ -317,6 +332,7 @@ func (s *Stream) TryCloseWrite() error {
 func (s *Stream) CloseWrite() error {
 	s.mu.Lock()
 	s.writeClosed = true
+	s.updatePending()
 	s.cond.Broadcast()
 	notify := s.notifyReadyLocked(false, true)
 	s.mu.Unlock()
@@ -332,11 +348,13 @@ func (s *Stream) CloseWrite() error {
 func (s *Stream) Close() error {
 	s.mu.Lock()
 	s.writeClosed = true
+	s.updatePending()
 	s.readClosed = true
 	if !s.resetRecv && !s.resetSent {
 		s.consumed += uint64(s.readQ.len())
 	}
 	s.readQ.reset()
+	s.readQ.done = nil
 	s.cond.Broadcast()
 	notify := s.notifyReadyLocked(true, true)
 	s.mu.Unlock()
@@ -371,6 +389,7 @@ func (s *Stream) Cut() {
 	s.mu.Lock()
 	if !s.resetSent && !s.resetRecv && !s.wantReset {
 		s.cut, s.resetCode = true, resetEnded
+		s.updatePending()
 	}
 	if s.err == nil {
 		s.err = ErrReset
@@ -436,6 +455,21 @@ func (s *Stream) LocalAddr() net.Addr  { return streamAddr("local") }
 func (s *Stream) RemoteAddr() net.Addr { return streamAddr(s.Addr()) }
 
 // The helpers below are for the connection's goroutine; the caller holds s.mu.
+
+// updatePending counts work even without credit. A window change cannot
+// create work on an empty stream. Keep data during wantReset: hasUnsent
+// still counts it until the reset goes out. Hold mu or call before publication.
+func (s *Stream) updatePending() {
+	pending := !s.resetSent && !s.resetRecv && (s.sendQ.len() != 0 || s.local && !s.openSent || s.finQueued() && !s.finSent)
+	if pending != s.pending {
+		s.pending = pending
+		if pending {
+			s.c.streamWork.Add(1)
+		} else {
+			s.c.streamWork.Add(-1)
+		}
+	}
+}
 
 func (s *Stream) finQueued() bool { return s.writeClosed && !s.cut }
 
@@ -564,28 +598,69 @@ func (s *Stream) readerPace(now time.Time, rtt time.Duration) {
 	s.took, s.tookAt = took, now
 }
 
-// segment is bytes that arrived ahead of a gap, kept until the gap fills.
+// segment is bytes that arrived ahead of a gap, kept until the gap fills: in a
+// buffer of their own, or in that of the packet that brought them.
 type segment struct {
 	off uint64
 	b   []byte
+	of  *lent
 }
 
-// keepSegment keeps a copy of data at off, in order of offset: the longest
-// copy of what starts at an offset.
-func (s *Stream) keepSegment(off uint64, data []byte, spare *buffers) {
+// lent is the buffer of a packet that is kept twice over: for its stripe, to
+// rebuild others with, and for a stream, whose bytes it brought ahead of a gap. It
+// goes to spare when nobody wants it any more. (The stream had a copy, and behind
+// a packet lost on a line of 600 Mbit/s there were 8 MB each way.)
+type lent struct {
+	b  []byte
+	by atomic.Int32 // who want it
+}
+
+func (l *lent) back(spare *buffers) {
+	if l.by.Add(-1) == 0 {
+		spare.put(l.b)
+	}
+}
+
+// keepSegment keeps data at off, in order of offset: the longest of what starts at
+// an offset. It is in of, if that is not nil, and else it is copied.
+func (s *Stream) keepSegment(off uint64, data []byte, of *lent, spare *buffers) {
 	i := sort.Search(len(s.segs), func(i int) bool { return s.segs[i].off >= off })
 	if i < len(s.segs) && s.segs[i].off == off {
-		if len(s.segs[i].b) < len(data) {
-			s.segs[i].b = append(segmentRoom(len(data), spare), data...)
+		if len(s.segs[i].b) >= len(data) {
+			return
 		}
-		return
+		s.segs[i].release(spare)
+	} else {
+		s.segs = append(s.segs, segment{})
+		copy(s.segs[i+1:], s.segs[i:])
 	}
-	s.segs = append(s.segs, segment{})
-	copy(s.segs[i+1:], s.segs[i:])
-	s.segs[i] = segment{off, append(segmentRoom(len(data), spare), data...)}
+	if of == nil {
+		data = append(segmentRoom(len(data), spare), data...)
+	} else {
+		of.by.Add(1)
+	}
+	s.segs[i] = segment{off, data, of}
 }
 
-// wholeBuffer is how long a segment is to be given a packet's buffer: many
+// release lets go of a segment's bytes.
+func (g segment) release(spare *buffers) {
+	if g.of != nil {
+		g.of.back(spare)
+	} else if len(g.b) >= wholeBuffer {
+		spare.put(g.b)
+	}
+}
+
+// backLocked gives the buffers of segments that were read to the packets to come.
+func (s *Stream) backLocked() {
+	if done := s.readQ.done; len(done) > 0 {
+		s.c.in.back(done)
+		clear(done)
+		s.readQ.done = done[:0]
+	}
+}
+
+// wholeBuffer is how long a segment is to have a packet's buffer: many
 // shorter ones would hold many times their length.
 const wholeBuffer = 1024
 
@@ -605,6 +680,13 @@ func (s *Stream) deliverLocked(b []byte) {
 	}
 	s.recvNext += uint64(len(b))
 	s.c.cfg.Carried.Add(uint64(len(b)))
+}
+
+// giveLocked is deliverLocked of what waited behind a gap.
+func (s *Stream) giveLocked(sg segment) {
+	s.readQ.give(sg)
+	s.recvNext += uint64(len(sg.b))
+	s.c.cfg.Carried.Add(uint64(len(sg.b)))
 }
 
 // finished: nothing more will go either way.
