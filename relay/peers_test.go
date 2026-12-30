@@ -324,7 +324,8 @@ func TestAClientBackFromAnotherPortIsTriedUnderItsKeyFirst(t *testing.T) {
 			}
 			defer func() { cancel(); cli.Wait() }() // it reads what the next test may set (quickTrials)
 			s.keys.gate.mu.Lock()
-			s.keys.gate.credit, s.keys.gate.at = -time.Hour, time.Now()
+			s.keys.gate.credit = [looking + 1]time.Duration{-time.Hour, -time.Hour, -time.Hour}
+			s.keys.gate.at = time.Now()
 			s.keys.gate.mu.Unlock()
 			d := cli.dialServer(cli.cfg(), 0, nil)
 			if d.err != nil {

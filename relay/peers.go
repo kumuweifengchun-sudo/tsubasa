@@ -98,23 +98,26 @@ type keyring struct {
 	refused eventLog // handshakes under a refused key
 	unowned eventLog // inner packets from addresses the sender does not hold
 
-	gate   trialGate // bounds the time spent trying keys on what authenticates under none
+	gate   trialGate // bounds the time spent on what comes from no client
 	failed eventLog  // handshakes that did not complete
 }
 
-// trialGate bounds the time a server spends trying its keys on datagrams that
-// turn out to authenticate under none of them. A datagram from an address the
-// server has no session with says nothing about which key it was made under, so
-// every key is tried, and anyone can send such datagrams: with a hundred keys
-// each costs a tenth of a millisecond, and a few megabits of them a whole core,
-// taken from the sessions that are up. (Answering only after the sender proved
-// its address, as WireGuard's cookies do, is not open to a server that must stay
-// silent to probes.)
+// trialGate bounds the time a server spends on datagrams that turn out to be no
+// client's. One from an address the server has no session with says nothing
+// about which key it was made under, so every key is tried, and anyone can send
+// such datagrams: with a hundred keys each costs a tenth of a millisecond, and a
+// few megabits of them a whole core, taken from the sessions that are up.
+// (Answering only after the sender proved its address, as WireGuard's cookies do,
+// is not open to a server that must stay silent to probes.)
 //
-// The time such trials may take is a budget: trialBudget per second, refilled
-// continuously, holding at most one second's worth. While it is spent, datagrams
-// that would need the trial are dropped untried. One from an address the server
-// already knows the key for needs no trial of every key, and is never dropped.
+// The time that goes into them is a budget, one part in trialShare of all there is.
+// Each dress that a datagram may come in has credits of its own, as a virtual
+// channel of a link has, so that what strangers send in one does not stand in the
+// way of clients who come in another; and those that are full leave what comes in
+// to the rest. Each source prefix (/24 or /48) is also bounded so one flood source
+// cannot exhaust the shared channel budget. While a dress or source has none,
+// datagrams in it are dropped untried. One from an address the server already knows
+// the key for needs no trial of every key, and is never dropped.
 type trialBucket struct {
 	credit time.Duration
 	at     time.Time
@@ -122,14 +125,16 @@ type trialBucket struct {
 
 type trialGate struct {
 	mu      sync.Mutex
-	trialBucket
+	credit  [looking + 1]time.Duration
+	at      time.Time // when the last of it came in
 	sources map[netip.Prefix]*trialBucket
 }
 
 const (
-	trialBudget      = 100 * time.Millisecond
-	trialSrcBudget   = 15 * time.Millisecond
-	trialMaxSources  = 4096
+	trialShare      = 10                    // which leaves a one-core server nine tenths for its sessions
+	trialBurst      = 25 * time.Millisecond // as much as a dress holds: what is spent at once, the sessions wait for
+	trialSrcBudget  = 15 * time.Millisecond
+	trialMaxSources = 4096
 )
 
 func sourcePrefix(a netip.Addr) netip.Prefix {
@@ -152,26 +157,23 @@ func (b *trialBucket) refill(now time.Time, budget time.Duration) {
 	b.at = now
 }
 
-// open reports whether a trial may be made at now.
-func (g *trialGate) open(now time.Time) bool {
+// open reports whether a datagram in a dress may be tried at now.
+func (g *trialGate) open(as dress, now time.Time) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.refill(now, trialBudget)
-	return g.credit > 0
+	g.refill(now)
+	return g.credit[as] > 0
 }
 
-// openFrom reports whether a trial from addr may be made under both per-prefix and global budgets.
-func (g *trialGate) openFrom(addr netip.Addr, now time.Time) bool {
+// openFrom reports whether a trial in a dress from addr may be made under both per-prefix and per-dress budgets.
+func (g *trialGate) openFrom(as dress, addr netip.Addr, now time.Time) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.refill(now, trialBudget)
-	if g.credit <= 0 {
+	g.refill(now)
+	if g.credit[as] <= 0 {
 		return false
 	}
-	if !addr.IsValid() {
-		return true
-	}
-	if g.sources == nil {
+	if !addr.IsValid() || g.sources == nil {
 		return true
 	}
 	pfx := sourcePrefix(addr)
@@ -182,20 +184,21 @@ func (g *trialGate) openFrom(addr netip.Addr, now time.Time) bool {
 	return true
 }
 
-// spent records that a trial which authenticated nothing took d.
-func (g *trialGate) spent(d time.Duration, now time.Time) {
-	g.mu.Lock()
-	g.refill(now, trialBudget)
-	g.credit -= d
-	g.mu.Unlock()
-}
-
-// spentFrom records a failed trial duration against both the source prefix and the global budget.
-func (g *trialGate) spentFrom(addr netip.Addr, d time.Duration, now time.Time) {
+// spent takes the time from start to now, which went into one that was no client's.
+func (g *trialGate) spent(as dress, start, now time.Time) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.refill(now, trialBudget)
-	g.credit -= d
+	g.refill(now)
+	g.credit[as] -= now.Sub(start)
+}
+
+// spentFrom records a failed trial duration against both the source prefix and the dress budget.
+func (g *trialGate) spentFrom(as dress, addr netip.Addr, start, now time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	d := now.Sub(start)
+	g.refill(now)
+	g.credit[as] -= d
 	if !addr.IsValid() {
 		return
 	}
@@ -220,6 +223,30 @@ func (g *trialGate) spentFrom(addr netip.Addr, d time.Duration, now time.Time) {
 	}
 	b.refill(now, trialSrcBudget)
 	b.credit -= d
+}
+
+// refill returns credits for the time since it last did, in equal parts to the
+// dresses that are not full (g.mu).
+func (g *trialGate) refill(now time.Time) {
+	if g.at.IsZero() {
+		for i := range g.credit {
+			g.credit[i] = trialBurst
+		}
+		g.at = now
+		return
+	}
+	more, short := now.Sub(g.at)/trialShare, time.Duration(0)
+	g.at = now
+	for _, c := range g.credit {
+		if c < trialBurst {
+			short++
+		}
+	}
+	for i, c := range g.credit {
+		if c < trialBurst && short > 0 {
+			g.credit[i] = min(c+more/short, trialBurst)
+		}
+	}
 }
 
 // errBusy is a handshake dropped untried: see trialGate.
@@ -372,14 +399,18 @@ func (k *keyring) reserve(keys []*serverKey) {
 // key alone) and returns the key it was made under. A handshake under a refused
 // key is reported as a failure, after logging why.
 func (k *keyring) accept(cfg Config, pkt []byte, only int, from *net.UDPAddr) (resp [][]byte, sess *crypto.Session, key *serverKey, err error) {
-	start := time.Now()
-	if only < 0 && !k.gate.openFrom(placeAt(from).Addr(), start) {
-		return nil, nil, nil, errBusy
+	addr := placeAt(from).Addr()
+	if start := time.Now(); only < 0 {
+		if !k.gate.openFrom(bare, addr, start) {
+			return nil, nil, nil, errBusy
+		}
+		defer func() {
+			if key == nil {
+				k.gate.spentFrom(bare, addr, start, time.Now())
+			}
+		}()
 	}
-	resp, sess, i, err := k.resp.AcceptKey(pkt, only, placeAt(from).Addr())
-	if only < 0 && errors.Is(err, crypto.ErrAuth) {
-		k.gate.spentFrom(placeAt(from).Addr(), time.Since(start), time.Now())
-	}
+	resp, sess, i, err := k.resp.AcceptKey(pkt, only, addr)
 	if err != nil {
 		// A response beside the error is for a peer that authenticated, and has its answer
 		// already but for a piece of it (crypto.ErrMore) or cannot be served (no protocol

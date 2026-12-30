@@ -338,23 +338,34 @@ func unmapped(a netip.AddrPort) netip.AddrPort {
 	return netip.AddrPortFrom(a.Addr().Unmap(), a.Port())
 }
 
+// mayLook says under which key a hello from addr is to be looked at: under any (-1),
+// or, past the budget for strangers' (trialGate), under that of the client who was
+// there, if one was.
+func (s *Server) mayLook(addr *net.UDPAddr, now time.Time) (only int, ok bool) {
+	if s.keys.gate.openFrom(looking, unmapped(addr.AddrPort()).Addr(), now) {
+		return -1, true
+	}
+	was, _, known := s.hinted(addr.AddrPort())
+	if known {
+		only = was.key.at
+	}
+	return only, known
+}
+
 // lookLong takes a datagram that begins with a long header: part of a
-// handshake flight, or something from a stranger. What strangers' flights cost
-// to look at is of the budget for that (trialGate). Past it only those are looked
-// at that come from where a client was, and under that client's key alone.
+// handshake flight, or something from a stranger.
 func (s *Server) lookLong(ctx context.Context, pkt []byte, addr *net.UDPAddr) {
 	from := unmapped(addr.AddrPort())
 	start := time.Now()
-	only := -1
-	if !s.keys.gate.openFrom(from.Addr(), start) {
-		was, _, known := s.hinted(addr.AddrPort())
-		if !known || was.as != looking {
-			s.lookStray(pkt, addr)
-			return
-		}
-		only = was.key.at
+	only, ok := s.mayLook(addr, start)
+	if !ok {
+		s.lookStray(pkt, addr)
+		return
 	}
 	o := s.look.acc.Offer(from, pkt, only)
+	if only < 0 && o.Verdict != mimic.FlightAnswered && o.Verdict != mimic.FlightRepeat {
+		s.keys.gate.spentFrom(looking, from.Addr(), start, time.Now())
+	}
 	switch o.Verdict {
 	case mimic.FlightRefused:
 		s.keys.noteRefused(s.cfg, s.keys.list()[o.Key], addr) // a tripwire: logged, not answered
@@ -385,7 +396,6 @@ func (s *Server) lookLong(ctx context.Context, pkt []byte, addr *net.UDPAddr) {
 	case mimic.FlightRepeat:
 		_ = s.sendRaw(o.Out, addr)
 	case mimic.FlightNotOurs:
-		s.keys.gate.spentFrom(from.Addr(), time.Since(start), time.Now())
 		if n, due := s.keys.failed.count(time.Now()); due {
 			s.cfg.logf("%d flight(s) were not handshakes of this build, the latest from %v: %v", n, addr, o.Err)
 		}
@@ -486,7 +496,7 @@ func (s *Server) followQUIC(ctx context.Context, name, addr, host string) string
 	var st mimic.SiteQUIC
 	var err error
 	for i := 0; i < lookSiteAsks && ctx.Err() == nil; i++ {
-		if st, err = s.askSiteQUIC(ctx, addr, host); err != nil || !st.Hybrid || st.Retry || st.ConnID < 8 {
+		if st, err = s.askSiteQUIC(ctx, addr, host); err != nil || !st.Hybrid || st.Retry {
 			break
 		}
 		sites = append(sites, st)
@@ -500,8 +510,6 @@ func (s *Server) followQUIC(ctx context.Context, name, addr, host string) string
 		return "acknowledged a QUIC handshake and did not go on with it: it does not serve HTTP/3 for that name. Choose a site that does"
 	case !st.Hybrid:
 		return fmt.Sprintf("does not answer with the post-quantum key exchange this server always answers with (it chose group %#04x): its answer is a kilobyte shorter than this server's. Choose a site that does", st.Group)
-	case st.ConnID < 8:
-		return fmt.Sprintf("uses connection IDs of %d bytes; with fewer than 8 a stranger's address cannot be told for real, and a download through this server stops after its first kilobytes. Choose another site", st.ConnID)
 	case !s.keys.look.SetQUICFlights(name, sites):
 		return "answers QUIC, in a first flight this server cannot follow; its answers keep a shape of their own"
 	default:
@@ -602,13 +610,13 @@ func handshakeSegments(wc wireConn, cfg Config, path *crypto.PathJoin, within ti
 func (s *Server) lookSegment(ctx context.Context, pkt []byte, addr *net.UDPAddr, f *faketcpServerConn) {
 	from := unmapped(addr.AddrPort())
 	start := time.Now()
-	if !s.keys.gate.openFrom(from.Addr(), start) {
-		f.strange()
-		return
+	only, ok := s.mayLook(addr, start)
+	if !ok {
+		return // its connection stays in doubt, and a client says it again
 	}
-	o := s.segLook.Offer(f.came(), pkt)
-	if o.Verdict == mimic.SegNotOurs {
-		s.keys.gate.spentFrom(from.Addr(), time.Since(start), time.Now())
+	o := s.segLook.Offer(f.came(), pkt, only)
+	if only < 0 && o.Verdict != mimic.SegAnswered && o.Verdict != mimic.SegRepeat {
+		s.keys.gate.spentFrom(looking, from.Addr(), start, time.Now())
 	}
 	switch o.Verdict {
 	case mimic.SegNotOurs:
@@ -627,8 +635,12 @@ func (s *Server) lookSegment(ctx context.Context, pkt []byte, addr *net.UDPAddr,
 		w := worn{key: s.keys.list()[o.Key], as: looking}
 		if o.Path != nil { // a further path of a session opens: as in lookLong
 			s.hint(addr.AddrPort(), w)
+			ss := s.session(o.Path.SID, w)
+			if ss != nil && o.Path.Back {
+				ss.cameBack(o.Path.Path, addr)
+			}
 			_ = f.say(o.Out, addr)
-			s.asksFor(s.session(o.Path.SID, w), o.Path.Path, o.Name)
+			s.asksFor(ss, o.Path.Path, o.Name)
 			return
 		}
 		if o.Session == nil {

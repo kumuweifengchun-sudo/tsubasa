@@ -109,6 +109,9 @@ const (
 	// FieldFrom: length u8 | address | port u16, where a node sees the other's
 	// packets of path 0 come from. The end's that answered.
 	FieldFrom byte = 0x19
+	// FieldCredit: n × (path u8 | packets u16), the paths each flow of which carries so many datagrams, both ways
+	// together, and then none. A client's, to a peer that has crypto.CapCredit.
+	FieldCredit byte = 0x1a
 
 	// FieldRekey: gen u32 (big-endian), signaling a symmetric HKDF key ratchet
 	// epoch transition. Sealed under the outgoing epoch so the peer adopts gen
@@ -116,7 +119,7 @@ const (
 	FieldRekey byte = 0x1E
 
 	// The declarations are FieldDeclLo to FieldDeclHi.
-	FieldDeclLo, FieldDeclHi byte = FieldFEC, FieldFrom
+	FieldDeclLo, FieldDeclHi byte = FieldFEC, FieldCredit
 )
 
 // HopLen is one hop's length in a FieldHops.
